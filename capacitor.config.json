@@ -1,0 +1,16 @@
+{
+  "appId": "com.pipo.companion",
+  "appName": "Pipo",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "minWebViewVersion": 74,
+    "allowMixedContent": false,
+    "captureInput": true,
+    "backgroundColor": "#050608",
+    "adjustMarginsForEdgeToEdge": "auto",
+    "webContentsDebuggingEnabled": false
+  }
+}

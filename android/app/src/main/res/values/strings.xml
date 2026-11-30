@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Pipo</string>
+    <string name="title_activity_main">Pipo</string>
+    <string name="package_name">com.pipo.companion</string>
+    <string name="custom_url_scheme">com.pipo.companion</string>
+</resources>

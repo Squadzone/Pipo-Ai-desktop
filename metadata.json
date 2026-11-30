@@ -1,0 +1,11 @@
+{
+  "name": "Remix Remix Mochi — Android Desktop AI Companion",
+  "description": "Ubah HP Android menjadi Desktop AI interaktif dengan emosi hidup, jam meja OLED, asisten suara Gemini, mode fokus, dan mini-game seperti robot EMO.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
