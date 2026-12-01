@@ -170,10 +170,9 @@ export function selectBehaviorForTouch(params: {
     cycle = 0,
   } = params;
 
-  const keepForm = prev.manualLock && prev.form !== 'visor';
   const clampedTouchX = touchXNorm !== null ? clamp(touchXNorm * 82, -88, 88) : null;
 
-  let nextForm: CharacterForm = prev.form;
+  const nextForm: CharacterForm = prev.form;
   let nextAction: CharacterAction = 'stand';
   let durationMs = 13500;
   let targetX = clampedTouchX ?? prev.stageX;
@@ -182,7 +181,6 @@ export function selectBehaviorForTouch(params: {
   switch (action) {
     case 'stroke':
     case 'pet': {
-      nextForm = keepForm ? prev.form : cycle % 4 === 3 ? 'chibi_kid' : 'kitty';
       nextAction = 'nuzzle';
       durationMs = 14000;
       if (clampedTouchX !== null) {
@@ -194,7 +192,6 @@ export function selectBehaviorForTouch(params: {
       break;
     }
     case 'tickle': {
-      nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'bunny' : 'chibi_kid';
       nextAction = cycle % 3 === 1 ? 'run' : 'hop';
       durationMs = 13000;
       targetX = nextAction === 'run' ? (prev.stageX >= 0 ? -94 : 94) : clamp(prev.stageX, -56, 56);
@@ -203,12 +200,10 @@ export function selectBehaviorForTouch(params: {
     }
     case 'poke': {
       if (emotion === 'angry' || emotion === 'pout' || emotion === 'grumpy') {
-        nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'chibi_kid' : 'kitty';
         nextAction = 'stomp';
         durationMs = 11000;
         targetX = clamp(prev.stageX, -42, 42);
       } else {
-        nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'bunny' : 'kitty';
         nextAction = 'hop';
         durationMs = 10000;
         targetX = prev.stageX >= 0 ? -52 : 52;
@@ -217,7 +212,6 @@ export function selectBehaviorForTouch(params: {
       break;
     }
     case 'shake': {
-      nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'kitty' : 'bunny';
       nextAction = 'run';
       durationMs = 10500;
       targetX = prev.stageX >= 0 ? -96 : 96;
@@ -225,7 +219,6 @@ export function selectBehaviorForTouch(params: {
       break;
     }
     case 'wave': {
-      nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'chibi_kid' : 'kitty';
       nextAction = 'wave';
       durationMs = 14000;
       targetX = 0;
@@ -233,21 +226,18 @@ export function selectBehaviorForTouch(params: {
       break;
     }
     case 'peekaboo': {
-      nextForm = keepForm ? prev.form : cycle % 2 === 0 ? 'bunny' : 'chibi_kid';
       nextAction = 'hop';
       durationMs = 13500;
       targetX = 0;
       break;
     }
     case 'cover': {
-      nextForm = keepForm ? prev.form : 'kitty';
       nextAction = 'curl';
       durationMs = 16000;
       targetX = 0;
       break;
     }
     case 'wake': {
-      nextForm = keepForm ? prev.form : 'chibi_kid';
       nextAction = 'walk';
       durationMs = 12000;
       targetX = prev.stageX >= 0 ? -68 : 68;
@@ -264,7 +254,7 @@ export function selectBehaviorForTouch(params: {
     targetX,
     facing,
     startedAt: now,
-    expiresAt: prev.manualLock ? null : now + durationMs,
+    expiresAt: prev.manualLock ? null : prev.expiresAt,
     playExpiresAt: prev.playExpiresAt,
     manualLock: prev.manualLock,
     triggerSource: 'touch',

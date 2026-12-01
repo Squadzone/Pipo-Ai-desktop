@@ -11,10 +11,22 @@ export interface NativeSpeechStartResult {
   unavailable?: boolean;
 }
 
+export interface NativeSpeechTtsResult {
+  available: boolean;
+  audioBase64?: string;
+  mimeType?: string;
+}
+
 export interface NativeSpeechPlugin {
   isAvailable(): Promise<NativeSpeechAvailability>;
   startListening(options?: { language?: string }): Promise<NativeSpeechStartResult>;
   stopListening(): Promise<void>;
+  synthesizeSpeech(options: {
+    text: string;
+    language?: string;
+    rate?: number;
+    pitch?: number;
+  }): Promise<NativeSpeechTtsResult>;
   addListener(
     eventName: 'speechState',
     listenerFunc: (data: { state: 'listening' | 'speech_start' | 'idle' }) => void,

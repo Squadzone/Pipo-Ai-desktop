@@ -12,8 +12,9 @@ import {
   stepCharacterKinematics,
   type CharacterKinematicsFrame,
 } from './characterBehavior';
+import { computeChildVoicePlaybackRate } from './soundSynth';
 
-test('touch actions morph Pipo into cute animal or chibi kid forms with expressive locomotion', () => {
+test('touch actions preserve active character form while triggering expressive locomotion', () => {
   const stroked = selectBehaviorForTouch({
     action: 'stroke',
     emotion: 'love',
@@ -22,37 +23,37 @@ test('touch actions morph Pipo into cute animal or chibi kid forms with expressi
     now: 1000,
     cycle: 0,
   });
-  assert.equal(stroked.form, 'kitty');
+  assert.equal(stroked.form, 'visor');
   assert.equal(stroked.action, 'nuzzle');
   assert.ok(stroked.targetX > 0);
 
-  const tickled = selectBehaviorForTouch({
+  const tickledKitty = selectBehaviorForTouch({
     action: 'tickle',
     emotion: 'laughing',
-    prev: INITIAL_CHARACTER_BEHAVIOR,
+    prev: { ...INITIAL_CHARACTER_BEHAVIOR, form: 'kitty', manualLock: true },
     now: 2000,
     cycle: 1,
   });
-  assert.equal(tickled.form, 'chibi_kid');
-  assert.equal(tickled.action, 'run');
+  assert.equal(tickledKitty.form, 'kitty');
+  assert.equal(tickledKitty.action, 'run');
 
-  const pokedAngry = selectBehaviorForTouch({
+  const pokedAngryBunny = selectBehaviorForTouch({
     action: 'poke',
     emotion: 'angry',
-    prev: INITIAL_CHARACTER_BEHAVIOR,
+    prev: { ...INITIAL_CHARACTER_BEHAVIOR, form: 'bunny', manualLock: true },
     now: 3000,
     cycle: 0,
   });
-  assert.equal(pokedAngry.form, 'chibi_kid');
-  assert.equal(pokedAngry.action, 'stomp');
+  assert.equal(pokedAngryBunny.form, 'bunny');
+  assert.equal(pokedAngryBunny.action, 'stomp');
 
   const covered = selectBehaviorForTouch({
     action: 'cover',
     emotion: 'sleepy',
-    prev: INITIAL_CHARACTER_BEHAVIOR,
+    prev: { ...INITIAL_CHARACTER_BEHAVIOR, form: 'chibi_kid', manualLock: true },
     now: 4000,
   });
-  assert.equal(covered.form, 'kitty');
+  assert.equal(covered.form, 'chibi_kid');
   assert.equal(covered.action, 'curl');
 });
 
@@ -130,9 +131,10 @@ test('stepCharacterKinematics walks/runs smoothly across stage bounds and revers
 });
 
 test('resolveBehaviorExpiry returns unlocked form to visor after timeout while preserving manualLock', () => {
-  const autoMorph = selectBehaviorForTouch({
-    action: 'tickle',
+  const autoMorph = selectBehaviorForCamera({
+    trigger: 'camera_initial',
     emotion: 'happy',
+    motionRatio: 0.2,
     prev: INITIAL_CHARACTER_BEHAVIOR,
     now: 1000,
     cycle: 0,
@@ -261,4 +263,17 @@ test('selectAutonomousCharacterBehavior triggers ball, snack, music, and roaming
   });
   assert.equal(nightRest.activity, 'rest');
   assert.equal(nightRest.behavior.action, 'curl');
+});
+
+test('computeChildVoicePlaybackRate applies strong child pitch shift differentiated by animation form', () => {
+  const visorRate = computeChildVoicePlaybackRate('happy', 'visor');
+  const kidRate = computeChildVoicePlaybackRate('happy', 'chibi_kid');
+  const bunnyRate = computeChildVoicePlaybackRate('happy', 'bunny');
+  const kittyRate = computeChildVoicePlaybackRate('happy', 'kitty');
+
+  assert.ok(visorRate >= 1.32);
+  assert.ok(kidRate > visorRate);
+  assert.ok(bunnyRate > kidRate);
+  assert.ok(kittyRate > bunnyRate);
+  assert.ok(computeChildVoicePlaybackRate('sleepy', 'kitty') >= 1.34);
 });

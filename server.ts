@@ -465,7 +465,7 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
   });
 
   app.post('/api/companion/tts', async (req, res) => {
-    const body = req.body as { text?: unknown; emotion?: unknown };
+    const body = req.body as { text?: unknown; emotion?: unknown; characterForm?: unknown };
     const text = typeof body?.text === 'string' ? body.text.trim().slice(0, 320) : '';
     if (!text) {
       res.status(400).json({ error: 'Teks suara kosong.' });
@@ -493,9 +493,11 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
       .trim();
 
     const emotionStr = typeof body?.emotion === 'string' ? body.emotion : 'happy';
+    const formStr = typeof body?.characterForm === 'string' ? body.characterForm : 'visor';
+
     const emotionMoodCue =
       emotionStr === 'angry' || emotionStr === 'pout' || emotionStr === 'grumpy'
-        ? 'adorably pouting and sulky like a cute little 5-year-old kid'
+        ? 'adorably pouting and sulky like a cute little 4-year-old kid'
         : emotionStr === 'sad' || emotionStr === 'scared'
           ? 'soft, tiny, vulnerable, teary little child'
           : emotionStr === 'sleepy'
@@ -506,9 +508,18 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
                 ? 'wide-eyed, amazed, squeaky surprised little child'
                 : emotionStr === 'laughing' || emotionStr === 'excited' || emotionStr === 'love'
                   ? 'giggly, bubbly, joyful adorable little child'
-                  : 'sweet, cheerful, innocent 5-year-old little child';
+                  : 'sweet, cheerful, innocent 4-year-old little child';
 
-    const speechStyle = `Tiny, adorable 5-year-old Indonesian child voice, bright high-pitched little kid timbre, sweet bubbly toddler-like innocence, cute expressive child intonation, ${emotionMoodCue}, clear natural Indonesian pronunciation`;
+    const formVoiceCue =
+      formStr === 'kitty'
+        ? 'tiny adorable kitten-child character voice, extra sweet soft mewling purr cadence, high delicate playful kitten warmth'
+        : formStr === 'bunny'
+          ? 'tiny bouncy bunny-child character voice, light airy squeaky excitement, cute playful hopping inflection'
+          : formStr === 'chibi_kid'
+            ? 'tiny bubbly 4-year-old Indonesian toddler child voice, bright innocent playground joy, cute childish syllables'
+            : 'cute 5-year-old little kid companion voice, bright youthful high timbre, expressive innocent melody';
+
+    const speechStyle = `${formVoiceCue}, ${emotionMoodCue}, slightly unhurried relaxed tempo with crystal-clear Indonesian child pronunciation`;
 
     const expressiveText =
       emotionStr === 'laughing'
@@ -518,6 +529,8 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
           : emotionStr === 'sleepy'
             ? `<breath> ${cleanSpeechText}`
             : cleanSpeechText;
+
+    const selectedVoiceName = formStr === 'visor' ? 'Zephyr' : 'Leda';
 
     const runTtsModel = (modelName: string) => {
       const textForModel = modelName === 'gemini-3.8-flash-tts' ? expressiveText : cleanSpeechText;
@@ -541,7 +554,7 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
             responseModalities: ['AUDIO'],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Zephyr' },
+                prebuiltVoiceConfig: { voiceName: selectedVoiceName },
               },
             },
           },

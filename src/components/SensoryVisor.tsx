@@ -964,7 +964,6 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
 
           {/* Main Fullscreen Autonomous OLED Sensory Visor with Dynamic Emotion Neon Glow */}
           <motion.main
-            ref={stageRef}
             data-emotion={emotion}
             data-neon-intensity={liveNeonIntensity.toFixed(2)}
             data-neon-color={neon.colorHex}
@@ -1010,41 +1009,6 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
               }}
             />
           </div>
-
-          {/* Full-Surface Touchscreen Sensory Layer (zero UI buttons) */}
-          <div
-            role="region"
-            tabIndex={0}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUpOrCancel}
-            onPointerCancel={handlePointerUpOrCancel}
-            onPointerLeave={() => {
-              handlePointerUpOrCancel();
-              setPointerGaze(null);
-            }}
-            onClick={handleVisorClick}
-            onKeyDown={handleVisorKeyDown}
-            aria-label={`Layar sentuh indera ${name}. Usap layar untuk mengelus, ketuk pipi untuk mencolek, atau ketuk dagu untuk menggelitik.`}
-            className="absolute inset-0 z-0 bg-transparent cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 rounded-none sm:rounded-3xl touch-none"
-          />
-
-          {/* One-Shot Touch Ripple Feedback (auto-clears cleanly right after fading out) */}
-          {touchRipple && (
-            <motion.span
-              key={touchRipple.key}
-              aria-hidden="true"
-              initial={{ scale: 0.3, opacity: 0.45 }}
-              animate={{ scale: 1.45, opacity: 0 }}
-              transition={{ duration: 0.38, ease: 'easeOut' }}
-              style={{
-                left: `${touchRipple.x}%`,
-                top: `${touchRipple.y}%`,
-                borderColor: accent,
-              }}
-              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-full border-2 z-10"
-            />
-          )}
 
           {/* Top Centered Desk Clock, Date & Battery Indicator + Top-Right Camera Lens */}
           <div
@@ -1187,19 +1151,54 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
               </svg>
             )}
 
-            {/* Framer Motion Organic Elastic Face Stage (spring morph on emotion switch) */}
-            <motion.div
-              key={emotion}
-              initial={{ scale: 0.94, y: 4 }}
-              animate={{ scale: 1, y: 0 }}
-              transition={{ type: 'spring', stiffness: 320, damping: 16, mass: 0.75 }}
-              className="w-full flex items-center justify-center"
+            {/* Touch-Focused Animation Stage (only touching the character/face animation triggers expressions) */}
+            <div
+              ref={stageRef}
+              role="region"
+              tabIndex={0}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUpOrCancel}
+              onPointerCancel={handlePointerUpOrCancel}
+              onPointerLeave={() => {
+                handlePointerUpOrCancel();
+                setPointerGaze(null);
+              }}
+              onClick={handleVisorClick}
+              onKeyDown={handleVisorKeyDown}
+              aria-label={`Area sentuh animasi ${name}. Usap animasi untuk mengelus, ketuk pipi untuk mencolek, atau ketuk dagu untuk menggelitik.`}
+              className="relative z-10 w-full max-w-[340px] sm:max-w-[510px] lg:max-w-[580px] mx-auto pointer-events-auto cursor-pointer touch-none rounded-2xl focus-visible:outline-2 focus-visible:outline-sky-400"
             >
-              <svg
-                viewBox="0 0 440 286"
-                className="w-full max-w-[340px] sm:max-w-[510px] lg:max-w-[580px] h-auto overflow-visible"
-                aria-hidden="true"
+              {/* One-Shot Touch Ripple Feedback inside the animation area */}
+              {touchRipple && (
+                <motion.span
+                  key={touchRipple.key}
+                  aria-hidden="true"
+                  initial={{ scale: 0.3, opacity: 0.45 }}
+                  animate={{ scale: 1.45, opacity: 0 }}
+                  transition={{ duration: 0.38, ease: 'easeOut' }}
+                  style={{
+                    left: `${touchRipple.x}%`,
+                    top: `${touchRipple.y}%`,
+                    borderColor: accent,
+                  }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-full border-2 z-20"
+                />
+              )}
+
+              {/* Framer Motion Organic Elastic Face Stage (spring morph on emotion switch) */}
+              <motion.div
+                key={emotion}
+                initial={{ scale: 0.94, y: 4 }}
+                animate={{ scale: 1, y: 0 }}
+                transition={{ type: 'spring', stiffness: 320, damping: 16, mass: 0.75 }}
+                className="w-full flex items-center justify-center pointer-events-none"
               >
+                <svg
+                  viewBox="0 0 440 286"
+                  className="w-full h-auto overflow-visible"
+                  aria-hidden="true"
+                >
                 <defs>
                   <radialGradient id="sensoryGlow" cx="50%" cy="50%" r="50%">
                     <stop
@@ -1347,44 +1346,46 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
                     </>
                   );
                 })()}
-              </svg>
-            </motion.div>
+                </svg>
+              </motion.div>
+            </div>
 
-            {/* Real-Time Intonation Audio Waveform when Pipo is speaking */}
-            <AnimatePresence>
-              {showSpeakingWave && (
-                <motion.div
-                  key="speaking-intonation-wave"
-                  initial={{ opacity: 0, scaleY: 0.4 }}
-                  animate={{ opacity: 1, scaleY: 1 }}
-                  exit={{ opacity: 0, scaleY: 0.4 }}
-                  transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                  className="mt-1 flex items-center justify-center"
-                  aria-hidden="true"
-                >
-                  <svg width="220" height="36" viewBox="0 0 220 36" className="overflow-visible">
-                    <path
-                      d={wavePoints}
-                      fill="none"
-                      stroke={accent}
-                      strokeWidth="2.6"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      opacity="0.9"
-                    />
-                    <path
-                      d={wavePoints}
-                      fill="none"
-                      stroke="#FFFFFF"
-                      strokeWidth="1"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      opacity="0.45"
-                    />
-                  </svg>
-                </motion.div>
-              )}
-            </AnimatePresence>
+            {/* Fixed-height slot for Intonation Audio Waveform so controls below never jump on touch */}
+            <div className="h-9 mt-1 flex items-center justify-center pointer-events-none" aria-hidden="true">
+              <AnimatePresence>
+                {showSpeakingWave && (
+                  <motion.div
+                    key="speaking-intonation-wave"
+                    initial={{ opacity: 0, scaleY: 0.4 }}
+                    animate={{ opacity: 1, scaleY: 1 }}
+                    exit={{ opacity: 0, scaleY: 0.4 }}
+                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                    className="flex items-center justify-center"
+                  >
+                    <svg width="220" height="36" viewBox="0 0 220 36" className="overflow-visible">
+                      <path
+                        d={wavePoints}
+                        fill="none"
+                        stroke={accent}
+                        strokeWidth="2.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        opacity="0.9"
+                      />
+                      <path
+                        d={wavePoints}
+                        fill="none"
+                        stroke="#FFFFFF"
+                        strokeWidth="1"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        opacity="0.45"
+                      />
+                    </svg>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
 
             {/* Dynamic Mini-Badge Emotion Status Bar below Pipo's face */}
             <EmotionStatusBar
@@ -1400,25 +1401,31 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
               }
             />
 
-            {/* Compact Character Form Selector (44px+ touch targets) */}
+            {/* Compact Character Form Selector (44px+ touch targets, isolated from animation stage) */}
             {onSelectForm && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onTouchEnd={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
-                className="pointer-events-auto mt-2 flex items-center justify-center gap-1.5 flex-wrap"
+                className="relative z-30 pointer-events-auto mt-2.5 flex items-center justify-center gap-1.5 flex-wrap"
                 role="group"
                 aria-label={`Ubah wujud ${name}`}
               >
-                <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0E14]/85 p-1">
+                <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0E14]/90 p-1">
                   {(['visor', 'kitty', 'bunny', 'chibi_kid'] as const).map((formId) => {
                     const active = characterBehavior.form === formId;
                     return (
                       <button
                         key={formId}
                         type="button"
-                        onClick={() => onSelectForm(formId)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectForm(formId);
+                        }}
                         aria-pressed={active}
-                        className={`min-h-[44px] min-w-[44px] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                        className={`min-h-[44px] min-w-[44px] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer touch-manipulation focus-visible:outline-2 focus-visible:outline-sky-400 ${
                           active
                             ? 'bg-sky-400/20 text-sky-300 border border-sky-400/45'
                             : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5 border border-transparent'
@@ -1560,7 +1567,7 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
             )}
 
             <p className="text-[11px] text-zinc-500/85">
-              Ketuk Bicara, ketik pesan, atau usap &amp; sentuh layar
+              Ketuk Bicara, ketik pesan, atau usap &amp; sentuh animasi
             </p>
           </div>
         </motion.main>

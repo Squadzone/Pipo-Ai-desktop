@@ -1,5 +1,6 @@
 import type { CharacterForm } from './characterBehavior';
 import type { AmbientAudioProfile, EmotionType } from './emotionEngine';
+import { NativeSpeech, isNativeSpeechSupported } from './nativeSpeech';
 
 type SfxKind =
   | 'tap'
@@ -762,10 +763,58 @@ export function playToySfx(
 }
 
 /**
+ * Synthesizes a cute short character-specific vocal intro accent right before/alongside speech
+ * so each animation form immediately sounds like its own lively character.
+ */
+function playCharacterSpeechSignature(
+  ctx: AudioContext,
+  characterForm: CharacterForm,
+  emotion: EmotionType,
+) {
+  if (characterForm === 'kitty') {
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(640, now);
+    osc.frequency.exponentialRampToValueAtTime(1040, now + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(720, now + 0.19);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1650, now);
+    bp.Q.value = 2.2;
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(0.048, now + 0.03);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.21);
+    osc.connect(bp);
+    bp.connect(env);
+    if (masterGainNode) env.connect(masterGainNode);
+    else env.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.23);
+    return;
+  }
+
+  if (characterForm === 'bunny') {
+    playTone(ctx, 960, 1580, 0.055, 0, 'sine', 0.04);
+    playTone(ctx, 1140, 1740, 0.06, 0.06, 'sine', 0.038);
+    return;
+  }
+
+  if (characterForm === 'chibi_kid') {
+    const lift = emotion === 'laughing' || emotion === 'excited' ? 1.1 : 1.0;
+    playTone(ctx, 784 * lift, 1046 * lift, 0.055, 0, 'sine', 0.038);
+    playTone(ctx, 1046 * lift, 1318 * lift, 0.07, 0.06, 'triangle', 0.035);
+    return;
+  }
+
+  playTone(ctx, 740, 1020, 0.05, 0, 'sine', 0.035);
+  playTone(ctx, 980, 1280, 0.06, 0.055, 'triangle', 0.032);
+}
+
+/**
  * Offline child-formant synthesizer routed through masterGainNode -> masterAnalyser.
- * Synthesizes playful childlike vocal syllables (F0 ~390–560 Hz + dual vocal-tract
- * formants F1/F2) so Pipo speaks expressively with live spectrum & waveform telemetry
- * even with zero internet connection.
+ * Distinctly voices kitty mews, bunny squeaks, bubbly 4yo toddler babble, and cute EMO child-robot syllables.
  */
 function playChildFormantVocalization(
   emotion: EmotionType,
@@ -775,30 +824,61 @@ function playChildFormantVocalization(
   const ctx = getAudioContext();
   if (!ctx) return 0;
 
-  if (characterForm === 'kitty' && syllableCount <= 2) {
-    playCatMeow(ctx, emotion);
-    return 320;
+  if (characterForm === 'kitty') {
+    if (syllableCount <= 2) {
+      playCatMeow(ctx, emotion);
+      return 340;
+    }
+    const reps = Math.min(4, Math.max(2, Math.ceil(syllableCount / 2)));
+    for (let r = 0; r < reps; r++) {
+      const tId = window.setTimeout(() => {
+        if (sharedAudioCtx) playCatMeow(sharedAudioCtx, emotion);
+      }, r * 300);
+      activeFormantTimers.push(tId);
+    }
+    return reps * 320;
+  }
+
+  if (characterForm === 'bunny' && syllableCount <= 3) {
+    playBunnySqueak(ctx, emotion);
+    return 300;
   }
 
   const formLift =
-    characterForm === 'kitty' ? 1.12 : characterForm === 'bunny' ? 1.09 : 1.0;
+    characterForm === 'bunny' ? 1.18 : characterForm === 'chibi_kid' ? 1.1 : 1.05;
 
   const baseF0 =
     (emotion === 'excited' || emotion === 'laughing' || emotion === 'love' || emotion === 'proud'
-      ? 565
+      ? 620
       : emotion === 'sleepy' || emotion === 'sad'
-        ? 410
+        ? 465
         : emotion === 'angry' || emotion === 'grumpy' || emotion === 'pout'
-          ? 425
-          : 495) * formLift;
+          ? 495
+          : 550) * formLift;
 
-  const syllableDuration = emotion === 'sleepy' || emotion === 'sad' ? 0.135 : 0.09;
-  const gapDuration = emotion === 'sleepy' ? 0.06 : 0.036;
+  const syllableDuration =
+    characterForm === 'bunny'
+      ? 0.072
+      : emotion === 'sleepy' || emotion === 'sad'
+        ? 0.13
+        : 0.092;
+  const gapDuration =
+    characterForm === 'bunny' ? 0.032 : emotion === 'sleepy' ? 0.055 : 0.036;
   const totalSec = syllableCount * (syllableDuration + gapDuration);
   activeFormantUntil = Math.max(activeFormantUntil, Date.now() + totalSec * 1000 + 80);
 
-  const f1Centers = [860, 1020, 760, 1120, 840];
-  const f2Centers = [2480, 2860, 2260, 3040, 2640];
+  const f1Centers =
+    characterForm === 'chibi_kid'
+      ? [980, 1140, 880, 1220, 960]
+      : characterForm === 'bunny'
+        ? [1060, 1260, 980, 1340, 1120]
+        : [900, 1080, 820, 1160, 920];
+  const f2Centers =
+    characterForm === 'chibi_kid'
+      ? [2760, 3120, 2580, 3260, 2900]
+      : characterForm === 'bunny'
+        ? [2980, 3360, 2820, 3480, 3140]
+        : [2560, 2920, 2380, 3080, 2720];
 
   for (let i = 0; i < syllableCount; i++) {
     const startAt = ctx.currentTime + i * (syllableDuration + gapDuration);
@@ -806,34 +886,34 @@ function playChildFormantVocalization(
 
     const pitchFactor =
       emotion === 'curious' || emotion === 'surprised'
-        ? 1 + (i / Math.max(1, syllableCount - 1)) * 0.26
+        ? 1 + (i / Math.max(1, syllableCount - 1)) * 0.28
         : emotion === 'sad' || emotion === 'sleepy'
-          ? 1 - (i / Math.max(1, syllableCount - 1)) * 0.14
-          : 0.96 + ((i % 3) - 1) * 0.1;
+          ? 1 - (i / Math.max(1, syllableCount - 1)) * 0.12
+          : 0.96 + ((i % 3) - 1) * 0.11;
 
     const osc = ctx.createOscillator();
-    osc.type = 'triangle';
+    osc.type = characterForm === 'bunny' ? 'sine' : 'triangle';
     const f0 = baseF0 * pitchFactor;
     osc.frequency.setValueAtTime(f0, startAt);
     osc.frequency.exponentialRampToValueAtTime(
-      Math.max(220, f0 * (emotion === 'curious' ? 1.2 : 0.95)),
+      Math.max(260, f0 * (characterForm === 'bunny' ? 1.24 : emotion === 'curious' ? 1.2 : 0.96)),
       stopAt,
     );
 
     const f1 = ctx.createBiquadFilter();
     f1.type = 'bandpass';
     f1.frequency.setValueAtTime(f1Centers[i % f1Centers.length], startAt);
-    f1.Q.value = 3.2;
+    f1.Q.value = 3.1;
 
     const f2 = ctx.createBiquadFilter();
     f2.type = 'bandpass';
     f2.frequency.setValueAtTime(f2Centers[i % f2Centers.length], startAt);
-    f2.Q.value = 4.0;
+    f2.Q.value = 3.8;
 
     const env = ctx.createGain();
-    const peak = syllableCount > 2 ? 0.11 : 0.065;
+    const peak = syllableCount > 2 ? 0.105 : 0.05;
     env.gain.setValueAtTime(0.0001, startAt);
-    env.gain.linearRampToValueAtTime(peak, startAt + 0.018);
+    env.gain.linearRampToValueAtTime(peak, startAt + 0.016);
     env.gain.exponentialRampToValueAtTime(0.0001, stopAt);
 
     osc.connect(f1);
@@ -940,24 +1020,195 @@ function decodeBase64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-function computeChildVoicePlaybackRate(
+export function computeChildVoicePlaybackRate(
   emotion: EmotionType,
   characterForm: CharacterForm = 'visor',
 ): number {
-  const base =
+  const emotionLift =
     emotion === 'excited' || emotion === 'laughing' || emotion === 'love' || emotion === 'proud'
-      ? 1.16
+      ? 0.05
       : emotion === 'surprised' || emotion === 'curious' || emotion === 'shy'
-        ? 1.15
+        ? 0.03
         : emotion === 'sleepy' || emotion === 'sad'
-          ? 1.08
+          ? -0.07
           : emotion === 'pout' || emotion === 'grumpy' || emotion === 'angry'
-            ? 1.11
-            : 1.14;
+            ? -0.02
+            : 0;
 
-  if (characterForm === 'kitty') return Math.min(1.23, base + 0.04);
-  if (characterForm === 'bunny') return Math.min(1.22, base + 0.03);
-  return base;
+  const formBase =
+    characterForm === 'kitty'
+      ? 1.44
+      : characterForm === 'bunny'
+        ? 1.4
+        : characterForm === 'chibi_kid'
+          ? 1.36
+          : 1.32;
+
+  return Math.max(1.22, Math.min(1.5, Number((formBase + emotionLift).toFixed(2))));
+}
+
+function getCharacterVocalTractProfile(characterForm: CharacterForm) {
+  switch (characterForm) {
+    case 'kitty':
+      return {
+        highpassHz: 280,
+        formantHz: 1580,
+        formantQ: 1.55,
+        formantGainDb: 3.4,
+        sparkleHz: 3650,
+        sparkleGainDb: 3.2,
+      };
+    case 'bunny':
+      return {
+        highpassHz: 260,
+        formantHz: 1920,
+        formantQ: 1.4,
+        formantGainDb: 3.0,
+        sparkleHz: 3850,
+        sparkleGainDb: 3.4,
+      };
+    case 'chibi_kid':
+      return {
+        highpassHz: 240,
+        formantHz: 1360,
+        formantQ: 1.25,
+        formantGainDb: 2.9,
+        sparkleHz: 3420,
+        sparkleGainDb: 3.0,
+      };
+    default:
+      return {
+        highpassHz: 215,
+        formantHz: 1700,
+        formantQ: 1.3,
+        formantGainDb: 2.5,
+        sparkleHz: 3300,
+        sparkleGainDb: 2.8,
+      };
+  }
+}
+
+async function playChildShiftedAudioBuffer(options: {
+  audioBase64: string;
+  mimeType: string;
+  emotion: EmotionType;
+  characterForm: CharacterForm;
+  reqId: number;
+  onStart?: () => void;
+  onEnd?: () => void;
+}): Promise<boolean> {
+  const { audioBase64, mimeType, emotion, characterForm, reqId, onStart, onEnd } = options;
+  const childPlaybackRate = computeChildVoicePlaybackRate(emotion, characterForm);
+  const bytes = decodeBase64ToBytes(audioBase64);
+  const ctx = getAudioContext();
+
+  if (ctx) {
+    try {
+      if ((ctx.state as string) !== 'running') {
+        await ctx.resume();
+      }
+      const arrayBuf = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(arrayBuf).set(bytes);
+      const decoded = await ctx.decodeAudioData(arrayBuf);
+      if (reqId !== activeTtsRequestId) return true;
+
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      src.playbackRate.value = childPlaybackRate;
+
+      // Remove adult chest resonance & shape character-specific child vocal-tract formants
+      const tract = getCharacterVocalTractProfile(characterForm);
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = tract.highpassHz;
+      highpass.Q.value = 0.72;
+
+      const formant = ctx.createBiquadFilter();
+      formant.type = 'peaking';
+      formant.frequency.value = tract.formantHz;
+      formant.Q.value = tract.formantQ;
+      formant.gain.value = tract.formantGainDb;
+
+      const sparkle = ctx.createBiquadFilter();
+      sparkle.type = 'peaking';
+      sparkle.frequency.value = tract.sparkleHz;
+      sparkle.Q.value = 0.9;
+      sparkle.gain.value = tract.sparkleGainDb;
+
+      src.connect(highpass);
+      highpass.connect(formant);
+      formant.connect(sparkle);
+      if (masterGainNode) {
+        sparkle.connect(masterGainNode);
+      } else {
+        sparkle.connect(ctx.destination);
+      }
+
+      const effectiveDurationMs = (decoded.duration / childPlaybackRate) * 1000;
+      activeTtsBufferSource = src;
+      activeFormantUntil = Date.now() + effectiveDurationMs + 160;
+      playCharacterSpeechSignature(ctx, characterForm, emotion);
+      onStart?.();
+
+      let ended = false;
+      const finishBuffer = () => {
+        if (ended) return;
+        ended = true;
+        if (activeTtsBufferSource === src) {
+          activeTtsBufferSource = null;
+        }
+        activeFormantUntil = 0;
+        if (reqId === activeTtsRequestId) {
+          onEnd?.();
+        }
+      };
+
+      src.onended = finishBuffer;
+      src.start();
+      const safetyId = window.setTimeout(
+        finishBuffer,
+        Math.max(1500, Math.round(effectiveDurationMs) + 600),
+      );
+      activeFormantTimers.push(safetyId);
+      return true;
+    } catch {
+      // Fall through to HTMLAudioElement playback
+    }
+  }
+
+  const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
+  audio.playbackRate = childPlaybackRate;
+  const pitchAudio = audio as HTMLAudioElement & {
+    preservesPitch?: boolean;
+    mozPreservesPitch?: boolean;
+    webkitPreservesPitch?: boolean;
+  };
+  pitchAudio.preservesPitch = false;
+  pitchAudio.mozPreservesPitch = false;
+  pitchAudio.webkitPreservesPitch = false;
+
+  activeTtsHtmlAudio = audio;
+  let finished = false;
+  const finishHtml = () => {
+    if (finished) return;
+    finished = true;
+    fallbackSpeechActive = false;
+    if (activeTtsHtmlAudio === audio) {
+      activeTtsHtmlAudio = null;
+    }
+    if (reqId === activeTtsRequestId) {
+      onEnd?.();
+    }
+  };
+  audio.onplay = () => {
+    if (reqId !== activeTtsRequestId) return;
+    fallbackSpeechActive = true;
+    onStart?.();
+  };
+  audio.onended = finishHtml;
+  audio.onerror = finishHtml;
+  await audio.play();
+  return true;
 }
 
 async function tryPlayGeminiTts(
@@ -981,7 +1232,7 @@ async function tryPlayGeminiTts(
     const resp = await fetch('/api/companion/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, emotion }),
+      body: JSON.stringify({ text, emotion, characterForm }),
       signal: controller.signal,
     });
     window.clearTimeout(timeoutId);
@@ -1011,110 +1262,52 @@ async function tryPlayGeminiTts(
 
     if (reqId !== activeTtsRequestId) return true;
 
-    const childPlaybackRate = computeChildVoicePlaybackRate(emotion, characterForm);
-    const bytes = decodeBase64ToBytes(data.audioBase64);
-    const ctx = getAudioContext();
-    if (ctx) {
-      try {
-        if ((ctx.state as string) !== 'running') {
-          await ctx.resume();
-        }
-        const arrayBuf = new ArrayBuffer(bytes.byteLength);
-        new Uint8Array(arrayBuf).set(bytes);
-        const decoded = await ctx.decodeAudioData(arrayBuf);
-        if (reqId !== activeTtsRequestId) return true;
-
-        const src = ctx.createBufferSource();
-        src.buffer = decoded;
-        src.playbackRate.value = childPlaybackRate;
-
-        // Lighten lower chest resonance & add cute bright child-vocal sparkle
-        const highpass = ctx.createBiquadFilter();
-        highpass.type = 'highpass';
-        highpass.frequency.value = 155;
-        highpass.Q.value = 0.7;
-
-        const sparkle = ctx.createBiquadFilter();
-        sparkle.type = 'peaking';
-        sparkle.frequency.value = 3100;
-        sparkle.Q.value = 0.9;
-        sparkle.gain.value = 2.6;
-
-        src.connect(highpass);
-        highpass.connect(sparkle);
-        if (masterGainNode) {
-          sparkle.connect(masterGainNode);
-        } else {
-          sparkle.connect(ctx.destination);
-        }
-
-        const effectiveDurationMs = (decoded.duration / childPlaybackRate) * 1000;
-        activeTtsBufferSource = src;
-        activeFormantUntil = Date.now() + effectiveDurationMs + 140;
-        onStart?.();
-
-        let ended = false;
-        const finishBuffer = () => {
-          if (ended) return;
-          ended = true;
-          if (activeTtsBufferSource === src) {
-            activeTtsBufferSource = null;
-          }
-          activeFormantUntil = 0;
-          if (reqId === activeTtsRequestId) {
-            onEnd?.();
-          }
-        };
-
-        src.onended = finishBuffer;
-        src.start();
-        const safetyId = window.setTimeout(
-          finishBuffer,
-          Math.max(1500, Math.round(effectiveDurationMs) + 600),
-        );
-        activeFormantTimers.push(safetyId);
-        return true;
-      } catch {
-        // Fall through to HTMLAudioElement playback
-      }
-    }
-
-    const mime = data.mimeType || 'audio/wav';
-    const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
-    audio.playbackRate = childPlaybackRate;
-    const pitchAudio = audio as HTMLAudioElement & {
-      preservesPitch?: boolean;
-      mozPreservesPitch?: boolean;
-      webkitPreservesPitch?: boolean;
-    };
-    pitchAudio.preservesPitch = false;
-    pitchAudio.mozPreservesPitch = false;
-    pitchAudio.webkitPreservesPitch = false;
-
-    activeTtsHtmlAudio = audio;
-    let finished = false;
-    const finishHtml = () => {
-      if (finished) return;
-      finished = true;
-      fallbackSpeechActive = false;
-      if (activeTtsHtmlAudio === audio) {
-        activeTtsHtmlAudio = null;
-      }
-      if (reqId === activeTtsRequestId) {
-        onEnd?.();
-      }
-    };
-    audio.onplay = () => {
-      if (reqId !== activeTtsRequestId) return;
-      fallbackSpeechActive = true;
-      onStart?.();
-    };
-    audio.onended = finishHtml;
-    audio.onerror = finishHtml;
-    await audio.play();
-    return true;
+    return await playChildShiftedAudioBuffer({
+      audioBase64: data.audioBase64,
+      mimeType: data.mimeType || 'audio/wav',
+      emotion,
+      characterForm,
+      reqId,
+      onStart,
+      onEnd,
+    });
   } catch {
     window.clearTimeout(timeoutId);
+    return false;
+  }
+}
+
+async function tryPlayAndroidNativeChildTts(
+  text: string,
+  emotion: EmotionType,
+  reqId: number,
+  onStart?: () => void,
+  onEnd?: () => void,
+  characterForm: CharacterForm = 'visor',
+): Promise<boolean> {
+  if (!isNativeSpeechSupported()) return false;
+  try {
+    const nativeRate =
+      characterForm === 'bunny' ? 0.82 : emotion === 'sleepy' || emotion === 'sad' ? 0.72 : 0.76;
+    const res = await NativeSpeech.synthesizeSpeech({
+      text,
+      language: 'id-ID',
+      rate: nativeRate,
+      pitch: 1.24,
+    });
+    if (reqId !== activeTtsRequestId) return true;
+    if (!res.available || !res.audioBase64) return false;
+
+    return await playChildShiftedAudioBuffer({
+      audioBase64: res.audioBase64,
+      mimeType: res.mimeType || 'audio/wav',
+      emotion,
+      characterForm,
+      reqId,
+      onStart,
+      onEnd,
+    });
+  } catch {
     return false;
   }
 }
@@ -1138,10 +1331,11 @@ async function resolveSpeechSynthesisVoices(): Promise<SpeechSynthesisVoice[]> {
 }
 
 /**
- * Multi-tier childlike voice synthesizer:
- * 1. Gemini TTS (`/api/companion/tts`) routed through Web Audio masterAnalyser for real lip-sync.
- * 2. On-device SpeechSynthesis (prioritizing Indonesian localService voices).
- * 3. Offline child-robot formant synthesis fallback when TTS engines are absent.
+ * Multi-tier childlike & character-matched voice synthesizer:
+ * 1. Gemini TTS (`/api/companion/tts`) routed through Web Audio child-formant & pitch shifter.
+ * 2. Android 10–16 native offline `TextToSpeech` synthesized WAV routed through Web Audio child-formant shifter.
+ * 3. On-device SpeechSynthesis (pitched up to 2.0) + character-matched vocal motif.
+ * 4. Offline child/animal formant synthesis fallback when TTS engines are absent.
  */
 export async function speakCuteAiVoice(
   text: string,
@@ -1168,8 +1362,23 @@ export async function speakCuteAiVoice(
     return;
   }
 
+  const playedAndroidNativeChildTts = await tryPlayAndroidNativeChildTts(
+    text,
+    emotion,
+    reqId,
+    onStart,
+    onEnd,
+    characterForm,
+  );
+  if (playedAndroidNativeChildTts || reqId !== activeTtsRequestId) {
+    return;
+  }
+
   // Play a gentle onset chirp matched to the active form (kitty meow / bunny squeak / child chirp)
-  playChildFormantVocalization(emotion, 2, characterForm);
+  const ctx = getAudioContext();
+  if (ctx) {
+    playCharacterSpeechSignature(ctx, characterForm, emotion);
+  }
 
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     speakOfflineFormantCadence(text, emotion, reqId, onStart, onEnd, characterForm);
@@ -1210,25 +1419,26 @@ export async function speakCuteAiVoice(
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = 'id-ID';
     const basePitch =
-      emotion === 'excited' || emotion === 'laughing' || emotion === 'love' || emotion === 'proud'
-        ? 1.94
-        : emotion === 'sleepy' || emotion === 'sad' || emotion === 'pout' || emotion === 'angry'
-          ? 1.7
-          : 1.86;
+      emotion === 'sleepy' || emotion === 'sad'
+        ? 1.9
+        : 2.0;
     utterance.pitch =
-      characterForm === 'kitty'
-        ? Math.min(2.0, basePitch + 0.08)
-        : characterForm === 'bunny'
-          ? Math.min(2.0, basePitch + 0.05)
-          : basePitch;
+      characterForm === 'visor'
+        ? basePitch
+        : 2.0;
 
     const baseRate =
       emotion === 'sleepy' || emotion === 'sad'
-        ? 0.94
+        ? 0.96
         : emotion === 'excited' || emotion === 'laughing'
-          ? 1.09
-          : 1.05;
-    utterance.rate = characterForm === 'bunny' ? Math.min(1.16, baseRate + 0.04) : baseRate;
+          ? 1.12
+          : 1.07;
+    utterance.rate =
+      characterForm === 'bunny'
+        ? Math.min(1.18, baseRate + 0.05)
+        : characterForm === 'kitty'
+          ? Math.min(1.14, baseRate + 0.02)
+          : baseRate;
 
     const idVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('id'));
     const chosenVoice =
