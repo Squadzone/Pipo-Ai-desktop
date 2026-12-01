@@ -146,3 +146,53 @@ test('evaluateOfflineInteraction responds warmly when voice activity is heard wi
   assert.ok(voiceRes.reply.toLowerCase().includes('suara') || voiceRes.reply.toLowerCase().includes('denger'));
 });
 
+test('evaluateOfflineInteraction uses OfflineVisionSnapshot for color, presence, and lighting shifts', () => {
+  const colorRes = evaluateOfflineInteraction({
+    transcript: 'Pipo ini warna apa?',
+    trigger: 'text',
+    state: INITIAL_COMPANION_STATE,
+    cameraActive: true,
+    visionSnapshot: {
+      ambientLuma: 120,
+      lightingState: 'comfortable',
+      lightingShift: null,
+      personPresent: true,
+      faceGaze: { x: 0.1, y: 0 },
+      faceCoverage: 0.12,
+      proximity: 'normal',
+      dominantColor: 'biru',
+      edgeDensity: 0.25,
+      capturedAt: Date.now(),
+    },
+    batteryLevel: 85,
+    batteryCharging: false,
+  });
+
+  assert.equal(colorRes.emotion, 'excited');
+  assert.ok(colorRes.reply.toLowerCase().includes('biru'));
+
+  const lightOnRes = evaluateOfflineInteraction({
+    trigger: 'camera_auto',
+    state: INITIAL_COMPANION_STATE,
+    cameraActive: true,
+    visionSnapshot: {
+      ambientLuma: 165,
+      lightingState: 'comfortable',
+      lightingShift: 'brightened',
+      personPresent: false,
+      faceGaze: null,
+      faceCoverage: 0,
+      proximity: 'none',
+      dominantColor: 'netral',
+      edgeDensity: 0.2,
+      capturedAt: Date.now(),
+    },
+    batteryLevel: 85,
+    batteryCharging: false,
+  });
+
+  assert.equal(lightOnRes.emotion, 'excited');
+  assert.ok(lightOnRes.reply.toLowerCase().includes('lampu'));
+});
+
+

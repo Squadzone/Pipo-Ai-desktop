@@ -10,7 +10,7 @@
     "allowMixedContent": false,
     "captureInput": true,
     "backgroundColor": "#050608",
-    "adjustMarginsForEdgeToEdge": "auto",
+    "adjustMarginsForEdgeToEdge": "disable",
     "webContentsDebuggingEnabled": false
   }
 }

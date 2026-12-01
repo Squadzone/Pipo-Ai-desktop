@@ -24,10 +24,24 @@ import {
   evaluateOfflineInteraction,
 } from './companion/offlineBrain';
 import {
+  CHARACTER_FORM_META,
+  INITIAL_CHARACTER_BEHAVIOR,
+  adaptStatusLineForForm,
+  resolveBehaviorExpiry,
+  selectAutonomousCharacterBehavior,
+  selectBehaviorForCamera,
+  selectBehaviorForTouch,
+  type CharacterAction,
+  type CharacterBehaviorState,
+  type CharacterForm,
+} from './companion/characterBehavior';
+import type { OfflineVisionSnapshot } from './companion/offlineVision';
+import {
   clearExternalMicRms,
-  emotionToSfx,
+  getMicStream,
+  playCharacterFormSfx,
   playPurrSound,
-  playRobotSfx,
+  playToySfx,
   pushExternalMicRms,
   sampleMicLevel,
   speakCuteAiVoice,
@@ -72,6 +86,11 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
+interface ConversationTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
 const STORAGE_KEY_STATE = 'mochi_sensory_state_v2';
 
 function loadInitialState(): CompanionState {
@@ -102,9 +121,21 @@ function loadInitialState(): CompanionState {
   }
 }
 
+function blobToBase64Payload(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca rekaman suara.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function App() {
   const [companion, setCompanion] = useState<CompanionState>(loadInitialState);
-  const [lastHeardText, setLastHeardText] = useState<string | null>(null);
   const [ambientLabel, setAmbientLabel] = useState<string>(() =>
     deriveOfflineAmbientLabel({
       hour: new Date().getHours(),
@@ -114,20 +145,28 @@ export default function App() {
   );
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
+  const [characterBehavior, setCharacterBehavior] = useState<CharacterBehaviorState>(
+    INITIAL_CHARACTER_BEHAVIOR,
+  );
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const nativeListeningActiveRef = useRef(false);
   const nativeSpeechUnavailableRef = useRef(false);
   const nativeRestartTimerRef = useRef<number | null>(null);
   const vadTimerRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const cancelRecorderRef = useRef(false);
+  const submitOnRecorderStopRef = useRef(false);
   const voiceLoopEnabledRef = useRef(false);
   const micPermissionBlockedRef = useRef(false);
   const speechEngineOfflineBlockedRef = useRef(false);
-  const micAnalyserBlockedRef = useRef(false);
   const speechRestartBackoffMsRef = useRef(700);
-  const hasUserGestureRef = useRef(false);
+  const aiServerCooldownUntilRef = useRef(0);
+  const quotaNoticeShownRef = useRef(false);
+  const hasUserGestureRef = useRef(isNativeSpeechSupported());
   const cameraErrorShownRef = useRef(false);
   const lastTouchAtRef = useRef<number | null>(null);
   const sensorSleepTimerRef = useRef<number | null>(null);
@@ -137,16 +176,29 @@ export default function App() {
   isAudioMutedRef.current = isAudioMuted;
   const autoCycleRef = useRef(0);
   const localBehaviorCycleRef = useRef(0);
+  const characterCycleRef = useRef(0);
   const isSpeakingRef = useRef(false);
+  const isThinkingRef = useRef(false);
   const lastGestureAtRef = useRef(0);
   const lastSpontaneousVoiceAtRef = useRef(0);
+  const lastStrokeVoiceAtRef = useRef(0);
   const prevChargingRef = useRef<boolean | null>(null);
   const recentRepliesRef = useRef<string[]>([]);
+  const conversationHistoryRef = useRef<ConversationTurn[]>([]);
   const companionRef = useRef(companion);
   companionRef.current = companion;
+  const characterBehaviorRef = useRef(characterBehavior);
+  characterBehaviorRef.current = characterBehavior;
 
   const battery = useDeviceBattery();
   const wakeLock = useWakeLock();
+
+  // Keep screen awake automatically on Android 10–16 while Pipo is running
+  useEffect(() => {
+    if (wakeLock.supported) {
+      void wakeLock.enable();
+    }
+  }, [wakeLock.enable, wakeLock.supported]);
 
   // Auto-dismiss transient notices gently without requiring a close button
   useEffect(() => {
@@ -164,6 +216,14 @@ export default function App() {
     }
   }, [companion]);
 
+  // Gently return unlocked temporary animal/child transformations to OLED visor after playtime
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setCharacterBehavior((prev) => resolveBehaviorExpiry(prev, Date.now()));
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, []);
+
   // Idle energy/sleepy/low-battery decay
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -180,6 +240,15 @@ export default function App() {
       window.clearInterval(vadTimerRef.current);
       vadTimerRef.current = null;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      cancelRecorderRef.current = true;
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
   }, []);
 
   const stopPassiveListening = useCallback(() => {
@@ -210,8 +279,14 @@ export default function App() {
   const startPassiveListeningRef = useRef<() => void>(() => {});
 
   const speakAutonomously = useCallback(
-    (text: string, targetEmotion: EmotionType, restoreEmotion?: EmotionType) => {
+    (
+      text: string,
+      targetEmotion: EmotionType,
+      restoreEmotion?: EmotionType,
+      formOverride?: CharacterForm,
+    ) => {
       if (isAudioMutedRef.current || !text.trim()) return;
+      const activeForm = formOverride ?? characterBehaviorRef.current.form;
       // Pause voice recognition briefly so Pipo never hears its own voice
       stopPassiveListening();
       void speakCuteAiVoice(
@@ -221,45 +296,58 @@ export default function App() {
         () => {
           isSpeakingRef.current = true;
           setIsSpeaking(true);
-          if (targetEmotion !== 'sleepy') {
-            setCompanion((c) => ({ ...c, emotion: 'speaking' }));
-          }
+          // Keep current active expression intact while speaking (e.g. disgusted/vomit, angry, pout, love)
         },
         () => {
           isSpeakingRef.current = false;
           setIsSpeaking(false);
-          setCompanion((c) => ({ ...c, emotion: restoreEmotion ?? targetEmotion }));
+          if (restoreEmotion && restoreEmotion !== targetEmotion) {
+            setCompanion((c) => (c.emotion === targetEmotion ? { ...c, emotion: restoreEmotion } : c));
+          }
           if (
             voiceLoopEnabledRef.current &&
             shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now()) &&
-            !micPermissionBlockedRef.current
+            !micPermissionBlockedRef.current &&
+            !isThinkingRef.current
           ) {
             window.setTimeout(() => {
-              if (!isSpeakingRef.current && voiceLoopEnabledRef.current) {
+              if (!isSpeakingRef.current && !isThinkingRef.current && voiceLoopEnabledRef.current) {
                 startPassiveListeningRef.current();
               }
-            }, 450);
+            }, 480);
           }
         },
+        activeForm,
       );
     },
     [stopPassiveListening],
   );
 
-  const runOfflineInteractRef = useRef<(payload: {
-    transcript?: string;
-    autonomousTopic?: AutonomousTopic;
-    trigger?: 'voice' | 'touch' | 'camera_initial' | 'camera_auto' | 'autonomous';
-    ambientLuma?: number | null;
-    motionRatio?: number;
-  }) => void>(() => {});
+  const runSmartInteractRef = useRef<
+    (payload: {
+      transcript?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      autonomousTopic?: AutonomousTopic;
+      trigger?: 'voice' | 'text' | 'touch' | 'camera_initial' | 'camera_auto' | 'autonomous';
+      ambientLuma?: number | null;
+      motionRatio?: number;
+      visionSnapshot?: OfflineVisionSnapshot | null;
+    }) => Promise<void>
+  >(async () => {});
+
+  const refreshSensorAwakeWindowRef = useRef<() => void>(() => {});
 
   const camera = useCameraVision({
     onPresenceWake: () => {
       setCompanion((prev) => {
         if (prev.emotion === 'sleepy' || prev.emotion === 'idle') {
           const next = applyInteraction(prev, 'wake');
-          playRobotSfx('tap', !isAudioMutedRef.current);
+          playCharacterFormSfx(
+            characterBehaviorRef.current.form,
+            next.emotion,
+            !isAudioMutedRef.current,
+          );
           return next;
         }
         return prev;
@@ -267,20 +355,35 @@ export default function App() {
     },
     onGesture: (gesture) => {
       lastGestureAtRef.current = Date.now();
+      if (gesture === 'wave' || gesture === 'peekaboo') {
+        refreshSensorAwakeWindowRef.current();
+      }
       const next = applyInteraction(companionRef.current, gesture);
-      setCompanion(next);
-      playRobotSfx(emotionToSfx(next.emotion), !isAudioMutedRef.current);
+      const nextBehavior = selectBehaviorForTouch({
+        action: gesture,
+        emotion: next.emotion,
+        prev: characterBehaviorRef.current,
+        now: Date.now(),
+        cycle: characterCycleRef.current++,
+      });
+      characterBehaviorRef.current = nextBehavior;
+      setCharacterBehavior(nextBehavior);
+
+      const adaptedLine = adaptStatusLineForForm(next.statusLine, nextBehavior.form);
+      setCompanion({ ...next, statusLine: adaptedLine });
+      playCharacterFormSfx(nextBehavior.form, next.emotion, !isAudioMutedRef.current);
       if (hasUserGestureRef.current && !isAudioMutedRef.current) {
-        speakAutonomously(next.statusLine, next.emotion, next.emotion);
+        speakAutonomously(adaptedLine, next.emotion, next.emotion, nextBehavior.form);
       }
     },
-    onAutoSceneCapture: ({ ambientLuma, motionRatio, isInitial }) => {
-      if (isSpeakingRef.current) {
+    onAutoSceneCapture: ({ ambientLuma, motionRatio, isInitial, visionSnapshot }) => {
+      if (isSpeakingRef.current || isThinkingRef.current) {
         return;
       }
-      runOfflineInteractRef.current({
+      void runSmartInteractRef.current({
         ambientLuma,
         motionRatio,
+        visionSnapshot,
         trigger: isInitial ? 'camera_initial' : 'camera_auto',
       });
     },
@@ -302,6 +405,18 @@ export default function App() {
   const sleepSensoryHardwareRef = useRef(sleepSensoryHardware);
   sleepSensoryHardwareRef.current = sleepSensoryHardware;
 
+  const refreshSensorAwakeWindow = useCallback(() => {
+    lastTouchAtRef.current = Date.now();
+    if (sensorSleepTimerRef.current !== null) {
+      window.clearTimeout(sensorSleepTimerRef.current);
+    }
+    sensorSleepTimerRef.current = window.setTimeout(() => {
+      sleepSensoryHardwareRef.current();
+    }, SENSOR_IDLE_TIMEOUT_MS);
+  }, []);
+
+  refreshSensorAwakeWindowRef.current = refreshSensorAwakeWindow;
+
   // Keep circadian & local ambient brightness label fresh 100% offline
   useEffect(() => {
     const updateAmbient = () => {
@@ -318,36 +433,165 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [camera.ambientLuma, camera.isActive]);
 
-  // 100% On-Device Sensory & Conversational Brain (zero network calls)
-  const runOfflineInteract = useCallback(
-    (payload: {
+  const handleVoiceCommandRef = useRef<(transcript: string) => boolean>(() => false);
+
+  // Hybrid AI + On-Device Sensory & Conversational Brain (Gemini API with seamless offline fallback)
+  const runSmartInteract = useCallback(
+    async (payload: {
       transcript?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
       autonomousTopic?: AutonomousTopic;
-      trigger?: 'voice' | 'touch' | 'camera_initial' | 'camera_auto' | 'autonomous';
+      trigger?: 'voice' | 'text' | 'touch' | 'camera_initial' | 'camera_auto' | 'autonomous';
       ambientLuma?: number | null;
       motionRatio?: number;
+      visionSnapshot?: OfflineVisionSnapshot | null;
     }) => {
       const trigger = payload.trigger ?? 'voice';
       const requestStartedAt = Date.now();
 
       if (
-        (trigger === 'camera_initial' || trigger === 'camera_auto') &&
+        trigger === 'camera_auto' &&
         (lastGestureAtRef.current > requestStartedAt - 1500 ||
           (lastTouchAtRef.current !== null && requestStartedAt - lastTouchAtRef.current < 2500))
       ) {
         return;
       }
 
-      if (payload.transcript) {
-        setLastHeardText(payload.transcript);
-      } else if (
-        trigger === 'autonomous' ||
-        trigger === 'camera_auto' ||
-        trigger === 'camera_initial'
-      ) {
-        setLastHeardText(null);
+      const isDirectTalk = trigger === 'voice' || trigger === 'text';
+      if (isDirectTalk) {
+        stopPassiveListening();
+        isThinkingRef.current = true;
+        setIsThinking(true);
+        setCompanion((prev) => ({
+          ...prev,
+          emotion: 'thinking',
+        }));
       }
 
+      const canTryServer =
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        Date.now() >= aiServerCooldownUntilRef.current &&
+        (isDirectTalk || trigger === 'autonomous' || Boolean(payload.audioBase64));
+
+      if (canTryServer) {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+        try {
+          const now = new Date();
+          const imageBase64 = camera.isActive ? camera.captureJpegBase64() : null;
+          const curr = companionRef.current;
+
+          const resp = await fetch('/api/companion/interact', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              transcript: payload.transcript,
+              audioBase64: payload.audioBase64,
+              audioMimeType: payload.audioMimeType,
+              imageBase64: imageBase64 ?? undefined,
+              autonomousTopic: payload.autonomousTopic,
+              trigger,
+              clientTimeIso: now.toISOString(),
+              clientTimeLabel: now.toLocaleString('id-ID'),
+              companionName: curr.name,
+              history: conversationHistoryRef.current,
+              stats: {
+                mood: curr.mood,
+                energy: curr.energy,
+                affection: curr.affection,
+                emotion: curr.emotion,
+              },
+              emotionalMemory: curr.emotionalMemory,
+            }),
+          });
+          window.clearTimeout(timeoutId);
+
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              transcript?: string | null;
+              reply: string;
+              emotion: EmotionType;
+              energyDelta?: number;
+              affectionDelta?: number;
+              weather?: { summary?: string } | null;
+            };
+
+            const resolvedTranscript = (data.transcript ?? payload.transcript ?? '').trim();
+            if (resolvedTranscript) {
+              if (payload.audioBase64 && handleVoiceCommandRef.current(resolvedTranscript)) {
+                isThinkingRef.current = false;
+                setIsThinking(false);
+                return;
+              }
+              conversationHistoryRef.current = [
+                ...conversationHistoryRef.current,
+                { role: 'user' as const, text: resolvedTranscript },
+                { role: 'model' as const, text: data.reply },
+              ].slice(-6);
+            }
+
+            if (data.weather?.summary) {
+              setAmbientLabel(data.weather.summary);
+            }
+
+            recentRepliesRef.current = [...recentRepliesRef.current.slice(-7), data.reply];
+            isThinkingRef.current = false;
+            setIsThinking(false);
+
+            setCompanion((prev) =>
+              applyAiTurnResult(prev, {
+                emotion: data.emotion,
+                energyDelta: data.energyDelta,
+                affectionDelta: data.affectionDelta,
+                replyPreview: data.reply,
+              }),
+            );
+
+            let activeForm = characterBehaviorRef.current.form;
+            if (trigger === 'camera_initial' || trigger === 'camera_auto') {
+              const snap = payload.visionSnapshot ?? camera.getVisionSnapshot();
+              const nextBehavior = selectBehaviorForCamera({
+                trigger,
+                emotion: data.emotion,
+                motionRatio: payload.motionRatio ?? 0.04,
+                personPresent: snap?.personPresent,
+                proximity: snap?.proximity,
+                lightingShift: snap?.lightingShift,
+                prev: characterBehaviorRef.current,
+                now: Date.now(),
+                cycle: characterCycleRef.current++,
+              });
+              activeForm = nextBehavior.form;
+              characterBehaviorRef.current = nextBehavior;
+              setCharacterBehavior(nextBehavior);
+            }
+
+            playCharacterFormSfx(activeForm, data.emotion, !isAudioMutedRef.current);
+            if (!isAudioMutedRef.current && (isDirectTalk || hasUserGestureRef.current)) {
+              speakAutonomously(data.reply, data.emotion, data.emotion, activeForm);
+            }
+            return;
+          }
+
+          if (resp.status === 429 || resp.status === 503) {
+            aiServerCooldownUntilRef.current = Date.now() + 5 * 60 * 1000;
+            if (resp.status === 429 && !quotaNoticeShownRef.current) {
+              quotaNoticeShownRef.current = true;
+              setNoticeText('Kuota AI server penuh sementara — Pipo lanjut pakai otak offline.');
+            }
+          }
+        } catch {
+          window.clearTimeout(timeoutId);
+          // Network/offline error: fall back seamlessly to local offlineBrain
+        }
+      }
+
+      isThinkingRef.current = false;
+      setIsThinking(false);
+
+      const snapshot = payload.visionSnapshot ?? camera.getVisionSnapshot();
       const result = evaluateOfflineInteraction({
         transcript: payload.transcript,
         trigger,
@@ -357,12 +601,20 @@ export default function App() {
         cameraActive: camera.isActive,
         ambientLuma: payload.ambientLuma ?? camera.ambientLuma,
         motionRatio: payload.motionRatio,
+        visionSnapshot: snapshot,
         batteryLevel: battery.level,
         batteryCharging: battery.charging,
         recentReplies: recentRepliesRef.current,
       });
 
       recentRepliesRef.current = [...recentRepliesRef.current.slice(-7), result.reply];
+      if (payload.transcript) {
+        conversationHistoryRef.current = [
+          ...conversationHistoryRef.current,
+          { role: 'user' as const, text: payload.transcript },
+          { role: 'model' as const, text: result.reply },
+        ].slice(-6);
+      }
 
       setCompanion((prev) =>
         applyAiTurnResult(prev, {
@@ -373,16 +625,34 @@ export default function App() {
         }),
       );
 
-      playRobotSfx(emotionToSfx(result.emotion), !isAudioMutedRef.current);
+      let activeForm = characterBehaviorRef.current.form;
+      if (trigger === 'camera_initial' || trigger === 'camera_auto') {
+        const nextBehavior = selectBehaviorForCamera({
+          trigger,
+          emotion: result.emotion,
+          motionRatio: payload.motionRatio ?? 0.04,
+          personPresent: snapshot?.personPresent,
+          proximity: snapshot?.proximity,
+          lightingShift: snapshot?.lightingShift,
+          prev: characterBehaviorRef.current,
+          now: Date.now(),
+          cycle: characterCycleRef.current++,
+        });
+        activeForm = nextBehavior.form;
+        characterBehaviorRef.current = nextBehavior;
+        setCharacterBehavior(nextBehavior);
+      }
 
-      if (!isAudioMutedRef.current && (trigger === 'voice' || hasUserGestureRef.current)) {
-        speakAutonomously(result.reply, result.emotion, result.emotion);
+      playCharacterFormSfx(activeForm, result.emotion, !isAudioMutedRef.current);
+
+      if (!isAudioMutedRef.current && (isDirectTalk || hasUserGestureRef.current)) {
+        speakAutonomously(result.reply, result.emotion, result.emotion, activeForm);
       }
     },
-    [battery.charging, battery.level, camera.ambientLuma, camera.isActive, speakAutonomously],
+    [battery.charging, battery.level, camera, speakAutonomously, stopPassiveListening],
   );
 
-  runOfflineInteractRef.current = runOfflineInteract;
+  runSmartInteractRef.current = runSmartInteract;
 
   const getSpeechRecognitionCtor = () => {
     if (typeof window === 'undefined') return null;
@@ -397,7 +667,6 @@ export default function App() {
     (transcript: string): boolean => {
       const cmd = parseHandsFreeVoiceCommand(transcript);
       if (!cmd) return false;
-      setLastHeardText(transcript);
 
       switch (cmd) {
         case 'mute': {
@@ -415,29 +684,43 @@ export default function App() {
         case 'unmute': {
           setIsAudioMuted(false);
           isAudioMutedRef.current = false;
-          const line = 'Hore! Suara Pipo nyala lagi nih, ayo ngobrol!';
+          const activeForm = characterBehaviorRef.current.form;
+          const line = adaptStatusLineForForm(
+            'Hore! Suara Pipo nyala lagi nih, ayo ngobrol!',
+            activeForm,
+          );
           setCompanion((prev) => ({
             ...prev,
             emotion: 'excited',
             lastInteractionAt: Date.now(),
             statusLine: line,
           }));
-          playRobotSfx('happy', true);
-          speakAutonomously(line, 'excited', 'happy');
+          playCharacterFormSfx(activeForm, 'excited', true);
+          speakAutonomously(line, 'excited', 'happy', activeForm);
           return true;
         }
         case 'sleep': {
           const next = applyInteraction(companionRef.current, 'cover');
+          const activeForm = characterBehaviorRef.current.form;
           setCompanion(next);
           sleepSensoryHardware();
-          playRobotSfx('sleepy', !isAudioMutedRef.current);
+          playCharacterFormSfx(activeForm, 'sleepy', !isAudioMutedRef.current);
           if (!isAudioMutedRef.current) {
-            speakAutonomously('Oke deh, Pipo bobo hemat daya dulu ya~ Zzz...', 'sleepy', 'sleepy');
+            speakAutonomously(
+              'Oke deh, Pipo bobo hemat daya dulu ya~ Zzz...',
+              'sleepy',
+              'sleepy',
+              activeForm,
+            );
           }
           return true;
         }
         case 'wake': {
-          const line = 'Pagi! Pipo udah bangun dan siap main lagi nih!';
+          const activeForm = characterBehaviorRef.current.form;
+          const line = adaptStatusLineForForm(
+            'Pagi! Pipo udah bangun dan siap main lagi nih!',
+            activeForm,
+          );
           setCompanion((prev) => ({
             ...prev,
             emotion: 'excited',
@@ -445,25 +728,31 @@ export default function App() {
             lastInteractionAt: Date.now(),
             statusLine: line,
           }));
-          playRobotSfx('happy', !isAudioMutedRef.current);
+          playCharacterFormSfx(activeForm, 'excited', !isAudioMutedRef.current);
           if (!isAudioMutedRef.current) {
-            speakAutonomously(line, 'excited', 'happy');
+            speakAutonomously(line, 'excited', 'happy', activeForm);
           }
           return true;
         }
         case 'camera_on': {
+          refreshSensorAwakeWindow();
           void camera.startCamera(false).then((ok) => {
             if (ok) {
-              const line = 'Mata Pipo udah kebuka! Halo kamu~';
+              refreshSensorAwakeWindow();
+              const activeForm = characterBehaviorRef.current.form;
+              const line = adaptStatusLineForForm(
+                'Mata Pipo udah kebuka! Halo kamu~',
+                activeForm,
+              );
               setCompanion((prev) => ({
                 ...prev,
                 emotion: 'curious',
                 lastInteractionAt: Date.now(),
                 statusLine: line,
               }));
-              playRobotSfx('happy', !isAudioMutedRef.current);
+              playCharacterFormSfx(activeForm, 'curious', !isAudioMutedRef.current);
               if (!isAudioMutedRef.current) {
-                speakAutonomously(line, 'curious', 'curious');
+                speakAutonomously(line, 'curious', 'curious', activeForm);
               }
             }
           });
@@ -471,45 +760,216 @@ export default function App() {
         }
         case 'camera_off': {
           camera.stopCamera();
-          const line = 'Oke, Pipo tutup mata kameranya dulu biar hemat baterai~';
+          const activeForm = characterBehaviorRef.current.form;
+          const line = adaptStatusLineForForm(
+            'Oke, Pipo tutup mata kameranya dulu biar hemat baterai~',
+            activeForm,
+          );
           setCompanion((prev) => ({
             ...prev,
             emotion: 'shy',
             lastInteractionAt: Date.now(),
             statusLine: line,
           }));
-          playRobotSfx('shy', !isAudioMutedRef.current);
+          playCharacterFormSfx(activeForm, 'shy', !isAudioMutedRef.current);
           if (!isAudioMutedRef.current) {
-            speakAutonomously(line, 'shy', 'idle');
+            speakAutonomously(line, 'shy', 'idle', activeForm);
+          }
+          return true;
+        }
+        case 'form_kitty':
+        case 'form_bunny':
+        case 'form_kid':
+        case 'form_visor': {
+          const targetForm: CharacterForm =
+            cmd === 'form_kitty'
+              ? 'kitty'
+              : cmd === 'form_bunny'
+                ? 'bunny'
+                : cmd === 'form_kid'
+                  ? 'chibi_kid'
+                  : 'visor';
+          const nextBehavior: CharacterBehaviorState = {
+            ...characterBehaviorRef.current,
+            form: targetForm,
+            action: targetForm === 'visor' ? 'stand' : targetForm === 'bunny' ? 'hop' : 'walk',
+            targetX: targetForm === 'visor' ? 0 : 72,
+            facing: 1,
+            startedAt: Date.now(),
+            expiresAt: null,
+            manualLock: targetForm !== 'visor',
+            triggerSource: 'voice',
+            burstKey: characterBehaviorRef.current.burstKey + 1,
+          };
+          characterBehaviorRef.current = nextBehavior;
+          setCharacterBehavior(nextBehavior);
+          const line =
+            targetForm === 'visor'
+              ? 'Cling! Pipo kembali ke layar wajah nih~'
+              : adaptStatusLineForForm(
+                  `Cling! Pipo berubah jadi ${CHARACTER_FORM_META[targetForm].title} nih! Lucu kan?!`,
+                  targetForm,
+                );
+          setCompanion((prev) => ({
+            ...prev,
+            emotion: 'excited',
+            lastInteractionAt: Date.now(),
+            statusLine: line,
+          }));
+          playCharacterFormSfx(targetForm, 'excited', !isAudioMutedRef.current);
+          if (!isAudioMutedRef.current) {
+            speakAutonomously(line, 'excited', 'happy', targetForm);
+          }
+          return true;
+        }
+        case 'action_run':
+        case 'action_walk':
+        case 'action_hop': {
+          const act: CharacterAction =
+            cmd === 'action_run' ? 'run' : cmd === 'action_walk' ? 'walk' : 'hop';
+          const prev = characterBehaviorRef.current;
+          const nextForm: CharacterForm =
+            prev.form === 'visor' ? (act === 'hop' ? 'bunny' : 'chibi_kid') : prev.form;
+          const nextBehavior: CharacterBehaviorState = {
+            ...prev,
+            form: nextForm,
+            action: act,
+            targetX: prev.stageX >= 0 ? -90 : 90,
+            facing: prev.stageX >= 0 ? -1 : 1,
+            startedAt: Date.now(),
+            expiresAt: prev.manualLock ? null : Date.now() + 14000,
+            triggerSource: 'voice',
+            burstKey: prev.burstKey + 1,
+          };
+          characterBehaviorRef.current = nextBehavior;
+          setCharacterBehavior(nextBehavior);
+          const rawLine =
+            act === 'run'
+              ? 'Wuuush! Lihat nih Pipo lagi lari-lari lincah!'
+              : act === 'walk'
+                ? 'Tap tap tap~ Pipo lagi jalan-jalan santai di layar!'
+                : 'Boing boing! Pipo lompat tinggi nih!';
+          const line = adaptStatusLineForForm(rawLine, nextForm);
+          setCompanion((p) => ({
+            ...p,
+            emotion: 'happy',
+            lastInteractionAt: Date.now(),
+            statusLine: line,
+          }));
+          playCharacterFormSfx(nextForm, 'happy', !isAudioMutedRef.current);
+          if (!isAudioMutedRef.current) {
+            speakAutonomously(line, 'happy', 'happy', nextForm);
           }
           return true;
         }
       }
     },
-    [camera, sleepSensoryHardware, speakAutonomously],
+    [camera, refreshSensorAwakeWindow, sleepSensoryHardware, speakAutonomously],
   );
 
-  const startVadFallback = useCallback(async () => {
+  handleVoiceCommandRef.current = handleVoiceCommand;
+
+  // Shared microphone stream VAD + MediaRecorder fallback (for browsers/WebViews without SpeechRecognition)
+  const startAudioCaptureFallback = useCallback(async () => {
     if (
       vadTimerRef.current !== null ||
       !voiceLoopEnabledRef.current ||
       !shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now()) ||
       micPermissionBlockedRef.current ||
-      isSpeakingRef.current
+      isSpeakingRef.current ||
+      isThinkingRef.current
     ) {
       return;
     }
+
     const micReady = await startMicAnalyser();
-    if (!micReady) return;
-    if (!voiceLoopEnabledRef.current || isSpeakingRef.current) return;
+    if (!micReady) {
+      micPermissionBlockedRef.current = true;
+      setNoticeText('Izin mikrofon belum aktif—kamu tetap bisa ketik pesan di bawah.');
+      setCompanion((prev) =>
+        prev.emotion === 'listening'
+          ? { ...prev, emotion: 'idle', statusLine: 'Ketik obrolan di bawah kalau mikrofon belum aktif ya~' }
+          : prev,
+      );
+      return;
+    }
+
+    if (!voiceLoopEnabledRef.current || isSpeakingRef.current || isThinkingRef.current) return;
+
+    const stream = getMicStream();
+    const chunks: BlobPart[] = [];
+    let chosenMimeType = 'audio/webm';
+    cancelRecorderRef.current = false;
+    submitOnRecorderStopRef.current = false;
+
+    let hasSpoken = false;
+    let activeVoiceTicks = 0;
+    let silenceTicks = 0;
+    const startedAt = Date.now();
+
+    if (stream && typeof MediaRecorder !== 'undefined') {
+      try {
+        const candidateTypes = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/mp4',
+        ];
+        const supportedType = candidateTypes.find((t) => MediaRecorder.isTypeSupported?.(t));
+        const recorder = supportedType
+          ? new MediaRecorder(stream, { mimeType: supportedType })
+          : new MediaRecorder(stream);
+        chosenMimeType = recorder.mimeType || supportedType || 'audio/webm';
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            chunks.push(ev.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          if (mediaRecorderRef.current === recorder) {
+            mediaRecorderRef.current = null;
+          }
+          const wasCancelled = cancelRecorderRef.current;
+          const forceSubmit = submitOnRecorderStopRef.current;
+          cancelRecorderRef.current = false;
+          submitOnRecorderStopRef.current = false;
+
+          if (wasCancelled) return;
+          if (!hasSpoken && !forceSubmit) return;
+
+          const audioBlob = new Blob(chunks, { type: chosenMimeType });
+          if (audioBlob.size < 600) {
+            void runSmartInteractRef.current({ trigger: 'voice' });
+            return;
+          }
+
+          void blobToBase64Payload(audioBlob)
+            .then((audioBase64) => {
+              if (audioBase64) {
+                void runSmartInteractRef.current({
+                  audioBase64,
+                  audioMimeType: chosenMimeType.split(';')[0] || 'audio/webm',
+                  trigger: 'voice',
+                });
+              } else {
+                void runSmartInteractRef.current({ trigger: 'voice' });
+              }
+            })
+            .catch(() => {
+              void runSmartInteractRef.current({ trigger: 'voice' });
+            });
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start(250);
+      } catch {
+        mediaRecorderRef.current = null;
+      }
+    }
 
     isListeningRef.current = true;
     setIsListening(true);
-
-    let activeVoiceTicks = 0;
-    let silenceTicks = 0;
-    let hasSpoken = false;
-    let lastTurnAt = 0;
 
     vadTimerRef.current = window.setInterval(() => {
       if (
@@ -519,11 +979,12 @@ export default function App() {
       ) {
         return;
       }
+
       const level = sampleMicLevel();
-      if (level > 0.16) {
+      if (level > 0.12) {
         activeVoiceTicks += 1;
         silenceTicks = 0;
-        if (activeVoiceTicks >= 3 && !hasSpoken) {
+        if (activeVoiceTicks >= 2 && !hasSpoken) {
           hasSpoken = true;
           setCompanion((prev) =>
             prev.emotion === 'sleepy' || prev.emotion === 'idle' || prev.emotion === 'curious'
@@ -531,25 +992,29 @@ export default function App() {
               : prev,
           );
         }
-      } else {
-        if (hasSpoken) {
-          silenceTicks += 1;
-          if (silenceTicks >= 6 && Date.now() - lastTurnAt > 2800) {
-            lastTurnAt = Date.now();
-            hasSpoken = false;
-            activeVoiceTicks = 0;
-            silenceTicks = 0;
-            stopVadFallback();
-            isListeningRef.current = false;
-            setIsListening(false);
-            runOfflineInteractRef.current({ trigger: 'voice' });
+      } else if (hasSpoken) {
+        silenceTicks += 1;
+        if (silenceTicks >= 8 || Date.now() - startedAt > 10000) {
+          hasSpoken = true;
+          if (vadTimerRef.current !== null) {
+            window.clearInterval(vadTimerRef.current);
+            vadTimerRef.current = null;
           }
-        } else {
-          activeVoiceTicks = Math.max(0, activeVoiceTicks - 1);
+          isListeningRef.current = false;
+          setIsListening(false);
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+            cancelRecorderRef.current = false;
+            submitOnRecorderStopRef.current = true;
+            mediaRecorderRef.current.stop();
+          } else {
+            void runSmartInteractRef.current({ trigger: 'voice' });
+          }
         }
+      } else {
+        activeVoiceTicks = Math.max(0, activeVoiceTicks - 1);
       }
     }, 120);
-  }, [stopVadFallback]);
+  }, []);
 
   const startPassiveListening = useCallback(() => {
     if (
@@ -559,16 +1024,15 @@ export default function App() {
       isListeningRef.current ||
       recognitionRef.current !== null ||
       nativeListeningActiveRef.current ||
-      isSpeakingRef.current
+      isSpeakingRef.current ||
+      isThinkingRef.current
     ) {
       return;
     }
 
-    // 1. Android APK Native SpeechRecognizer Bridge (handles Android 10–16 WebView)
+    // 1. Android APK Native SpeechRecognizer Bridge
     if (isNativeSpeechSupported() && !nativeSpeechUnavailableRef.current) {
-      // Release WebRTC mic analyser so Android SpeechRecognizer gets exclusive Audio HAL access
       stopMicAnalyser();
-      micAnalyserBlockedRef.current = true;
       nativeListeningActiveRef.current = true;
       isListeningRef.current = true;
       setIsListening(true);
@@ -584,8 +1048,7 @@ export default function App() {
               setNoticeText('Izin mikrofon diperlukan agar Pipo bisa mendengar suaramu.');
             } else if (res.unavailable) {
               nativeSpeechUnavailableRef.current = true;
-              micAnalyserBlockedRef.current = false;
-              void startVadFallback();
+              void startAudioCaptureFallback();
             }
           }
         })
@@ -594,19 +1057,21 @@ export default function App() {
           isListeningRef.current = false;
           setIsListening(false);
           nativeSpeechUnavailableRef.current = true;
-          micAnalyserBlockedRef.current = false;
-          void startVadFallback();
+          void startAudioCaptureFallback();
         });
       return;
     }
 
     // 2. Standard Web Speech API (Chrome / Desktop browser)
+    // Make sure Web Audio mic stream is released first so SpeechRecognition never collides with getUserMedia
     const SpeechCtor = speechEngineOfflineBlockedRef.current ? null : getSpeechRecognitionCtor();
     if (!SpeechCtor) {
-      // 3. Offline Web Audio VAD fallback if neither NativeSpeech nor Web Speech API exists
-      void startVadFallback();
+      // 3. MediaRecorder + VAD fallback when Web Speech API is absent/blocked
+      void startAudioCaptureFallback();
       return;
     }
+
+    stopMicAnalyser();
 
     try {
       const rec = new SpeechCtor();
@@ -627,45 +1092,54 @@ export default function App() {
       rec.onresult = (event) => {
         speechRestartBackoffMsRef.current = 700;
         const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+        isListeningRef.current = false;
         setIsListening(false);
         if (!transcript) return;
         if (handleVoiceCommand(transcript)) {
           return;
         }
-        setLastHeardText(transcript);
-        runOfflineInteractRef.current({
+        void runSmartInteractRef.current({
           transcript,
           trigger: 'voice',
         });
       };
 
       rec.onerror = (ev) => {
+        isListeningRef.current = false;
         setIsListening(false);
         if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
           micPermissionBlockedRef.current = true;
-        } else if (ev?.error === 'network' || ev?.error === 'language-not-supported') {
+          voiceLoopEnabledRef.current = false;
+          setNoticeText('Izin mikrofon diblokir browser—kamu tetap bisa ketik obrolan di bawah.');
+        } else if (
+          ev?.error === 'network' ||
+          ev?.error === 'language-not-supported' ||
+          ev?.error === 'audio-capture'
+        ) {
           speechEngineOfflineBlockedRef.current = true;
-        } else if (ev?.error === 'audio-capture') {
-          micAnalyserBlockedRef.current = true;
-          stopMicAnalyser();
-          speechRestartBackoffMsRef.current = Math.min(6000, speechRestartBackoffMsRef.current * 2);
         } else if (ev?.error === 'aborted') {
-          speechRestartBackoffMsRef.current = Math.min(4000, speechRestartBackoffMsRef.current + 800);
+          speechRestartBackoffMsRef.current = Math.min(3500, speechRestartBackoffMsRef.current + 600);
         }
       };
 
       rec.onend = () => {
         recognitionRef.current = null;
+        isListeningRef.current = false;
         setIsListening(false);
         if (
           voiceLoopEnabledRef.current &&
           shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now()) &&
           !micPermissionBlockedRef.current &&
-          !isSpeakingRef.current
+          !isSpeakingRef.current &&
+          !isThinkingRef.current
         ) {
+          if (speechEngineOfflineBlockedRef.current) {
+            void startAudioCaptureFallback();
+            return;
+          }
           const delay = speechRestartBackoffMsRef.current;
           window.setTimeout(() => {
-            if (!isSpeakingRef.current && voiceLoopEnabledRef.current) {
+            if (!isSpeakingRef.current && !isThinkingRef.current && voiceLoopEnabledRef.current) {
               startPassiveListeningRef.current();
             }
           }, delay);
@@ -680,9 +1154,9 @@ export default function App() {
       recognitionRef.current = null;
       isListeningRef.current = false;
       setIsListening(false);
-      void startVadFallback();
+      void startAudioCaptureFallback();
     }
-  }, [handleVoiceCommand, startVadFallback]);
+  }, [handleVoiceCommand, startAudioCaptureFallback]);
 
   startPassiveListeningRef.current = startPassiveListening;
 
@@ -713,10 +1187,8 @@ export default function App() {
       NativeSpeech.addListener('speechRms', ({ level }) => {
         pushExternalMicRms(level);
       }),
-      NativeSpeech.addListener('speechPartial', ({ transcript }) => {
-        if (transcript.trim()) {
-          setLastHeardText(transcript.trim());
-        }
+      NativeSpeech.addListener('speechPartial', () => {
+        // Keep input hidden until response; output-only display
       }),
       NativeSpeech.addListener('speechResult', ({ transcript }) => {
         nativeListeningActiveRef.current = false;
@@ -730,8 +1202,7 @@ export default function App() {
         if (handleVoiceCommand(clean)) {
           return;
         }
-        setLastHeardText(clean);
-        runOfflineInteractRef.current({
+        void runSmartInteractRef.current({
           transcript: clean,
           trigger: 'voice',
         });
@@ -753,13 +1224,13 @@ export default function App() {
           reason === 'network'
         ) {
           nativeSpeechUnavailableRef.current = true;
-          micAnalyserBlockedRef.current = false;
           if (
             voiceLoopEnabledRef.current &&
             shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now()) &&
-            !isSpeakingRef.current
+            !isSpeakingRef.current &&
+            !isThinkingRef.current
           ) {
-            void startVadFallback();
+            void startAudioCaptureFallback();
           }
           return;
         }
@@ -768,7 +1239,8 @@ export default function App() {
           voiceLoopEnabledRef.current &&
           shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now()) &&
           !micPermissionBlockedRef.current &&
-          !isSpeakingRef.current
+          !isSpeakingRef.current &&
+          !isThinkingRef.current
         ) {
           const delay =
             reason === 'no_match' || reason === 'speech_timeout'
@@ -780,7 +1252,7 @@ export default function App() {
           }
           nativeRestartTimerRef.current = window.setTimeout(() => {
             nativeRestartTimerRef.current = null;
-            if (!isSpeakingRef.current && voiceLoopEnabledRef.current) {
+            if (!isSpeakingRef.current && !isThinkingRef.current && voiceLoopEnabledRef.current) {
               startPassiveListeningRef.current();
             }
           }, delay);
@@ -793,7 +1265,7 @@ export default function App() {
         handles.forEach((h) => void h.remove());
       });
     };
-  }, [handleVoiceCommand, startVadFallback]);
+  }, [handleVoiceCommand, startAudioCaptureFallback]);
 
   // Generative Ambient Background Audio synced to mood, environment, and speaking/listening ducking
   useEffect(() => {
@@ -864,7 +1336,7 @@ export default function App() {
         }),
         statusLine: behavior.statusLine,
       }));
-      playRobotSfx('love', !isAudioMutedRef.current);
+      playCharacterFormSfx(characterBehaviorRef.current.form, 'love', !isAudioMutedRef.current);
       if (hasUserGestureRef.current && !isAudioMutedRef.current) {
         speakAutonomously(behavior.statusLine, behavior.emotion, 'happy');
       }
@@ -872,65 +1344,129 @@ export default function App() {
     prevChargingRef.current = battery.charging;
   }, [battery.charging, battery.level, battery.supported, speakAutonomously]);
 
-  // Local Autonomous Living Creature Micro-Behaviors (runs every ~24s completely offline without camera/mic)
+  // Local Autonomous Living Creature Loop: spontaneously plays ball/snack/music, roams, morphs & chats offline
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (isSpeakingRef.current) return;
+      if (isSpeakingRef.current || isThinkingRef.current || isListeningRef.current) return;
       const prev = companionRef.current;
       const now = Date.now();
       const idleMs = now - (prev.lastInteractionAt || now);
-      if (idleMs < 18000) return;
+      if (idleMs < 10000) return;
 
-      const behavior = computeAutonomousBehavior({
-        state: prev,
-        hour: new Date().getHours(),
-        idleMs,
-        cycleIndex: localBehaviorCycleRef.current++,
-        batteryLevel: battery.level,
-        batteryCharging: battery.charging,
+      const cycle = localBehaviorCycleRef.current++;
+      const hour = new Date().getHours();
+
+      // Every 4th beat (or when battery low / late night / long lonely), use emotional/daydream chatter
+      const useMoodChatter =
+        cycle % 4 === 3 ||
+        (battery.level !== null && battery.level <= 20 && !battery.charging);
+
+      if (useMoodChatter) {
+        const behavior = computeAutonomousBehavior({
+          state: prev,
+          hour,
+          idleMs,
+          cycleIndex: cycle,
+          batteryLevel: battery.level,
+          batteryCharging: battery.charging,
+        });
+        const activeForm = characterBehaviorRef.current.form;
+        const adaptedLine = adaptStatusLineForForm(behavior.statusLine, activeForm);
+        setCompanion((curr) => ({
+          ...curr,
+          emotion: behavior.emotion,
+          mood: clampStat(curr.mood + behavior.moodDelta),
+          energy: clampStat(curr.energy + behavior.energyDelta),
+          statusLine: adaptedLine,
+        }));
+
+        if (
+          hasUserGestureRef.current &&
+          !isAudioMutedRef.current &&
+          now - lastSpontaneousVoiceAtRef.current > 18000
+        ) {
+          lastSpontaneousVoiceAtRef.current = now;
+          playCharacterFormSfx(activeForm, behavior.emotion, true);
+          speakAutonomously(adaptedLine, behavior.emotion, behavior.emotion, activeForm);
+        }
+        return;
+      }
+
+      const choice = selectAutonomousCharacterBehavior({
+        prev: characterBehaviorRef.current,
+        emotion: prev.emotion,
+        hour,
+        energy: prev.energy,
+        now,
+        cycle,
       });
 
+      characterBehaviorRef.current = choice.behavior;
+      setCharacterBehavior(choice.behavior);
       setCompanion((curr) => ({
         ...curr,
-        emotion: behavior.emotion,
-        mood: clampStat(curr.mood + behavior.moodDelta),
-        energy: clampStat(curr.energy + behavior.energyDelta),
-        statusLine: behavior.statusLine,
+        emotion: choice.emotion,
+        mood: clampStat(curr.mood + choice.moodDelta),
+        energy: clampStat(curr.energy + choice.energyDelta),
+        statusLine: choice.line,
       }));
 
-      // Speak softly at most once every 50 seconds on spontaneous thoughts once audio is unlocked
-      if (
-        behavior.shouldSpeak &&
-        hasUserGestureRef.current &&
-        !isAudioMutedRef.current &&
-        now - lastSpontaneousVoiceAtRef.current > 50000
-      ) {
-        lastSpontaneousVoiceAtRef.current = now;
-        playRobotSfx(emotionToSfx(behavior.emotion), true);
-        speakAutonomously(behavior.statusLine, behavior.emotion, behavior.emotion);
+      if (hasUserGestureRef.current && !isAudioMutedRef.current) {
+        if (choice.toy) {
+          playToySfx(choice.toy, choice.behavior.form, true);
+        } else {
+          playCharacterFormSfx(choice.behavior.form, choice.emotion, true);
+        }
+
+        if (now - lastSpontaneousVoiceAtRef.current > 18000) {
+          lastSpontaneousVoiceAtRef.current = now;
+          if (choice.toy === 'music') {
+            window.setTimeout(() => {
+              if (!isSpeakingRef.current && !isListeningRef.current && !isAudioMutedRef.current) {
+                speakAutonomously(
+                  choice.line,
+                  choice.emotion,
+                  choice.emotion,
+                  choice.behavior.form,
+                );
+              }
+            }, 1900);
+          } else {
+            speakAutonomously(
+              choice.line,
+              choice.emotion,
+              choice.emotion,
+              choice.behavior.form,
+            );
+          }
+        }
       }
-    }, 24000);
+    }, 13000);
 
     return () => window.clearInterval(id);
   }, [battery.charging, battery.level, speakAutonomously]);
 
-  // Autonomous Offline Thought Heartbeat (circadian, memory & battery awareness)
+  // Autonomous Thought Heartbeat (circadian, memory, weather & free-form talk)
   useEffect(() => {
     const triggerAutonomous = () => {
-      if (isSpeakingRef.current) return;
+      if (isSpeakingRef.current || isThinkingRef.current || isListeningRef.current) return;
+      const now = Date.now();
+      const idleMs = now - (companionRef.current.lastInteractionAt || now);
+      if (idleMs < 11000) return;
+
       const topic = selectAutonomousTopic({
         isCameraActive: camera.isActive,
         cycleIndex: autoCycleRef.current++,
         energy: companionRef.current.energy,
       });
-      runOfflineInteractRef.current({
+      void runSmartInteractRef.current({
         autonomousTopic: topic,
         trigger: 'autonomous',
       });
     };
 
-    const firstTimer = window.setTimeout(triggerAutonomous, 42000);
-    const loopTimer = window.setInterval(triggerAutonomous, 160000);
+    const firstTimer = window.setTimeout(triggerAutonomous, 26000);
+    const loopTimer = window.setInterval(triggerAutonomous, 58000);
 
     return () => {
       window.clearTimeout(firstTimer);
@@ -938,10 +1474,14 @@ export default function App() {
     };
   }, [camera.isActive]);
 
+  // Touching the screen unlocks audio & screen wake-lock ONLY—never auto-starts camera or mic
   const wakeSensorsOnTouch = useCallback(() => {
     hasUserGestureRef.current = true;
-    lastTouchAtRef.current = Date.now();
     unlockAudioContext();
+
+    if (isListeningRef.current || voiceLoopEnabledRef.current || camera.isActive) {
+      refreshSensorAwakeWindow();
+    }
 
     if (!isAudioMutedRef.current) {
       const curr = companionRef.current;
@@ -962,45 +1502,10 @@ export default function App() {
     if (wakeLock.supported && !wakeLock.active) {
       void wakeLock.enable();
     }
-
-    // Schedule automatic battery-saving shutdown of camera & mic when there is no touch
-    if (sensorSleepTimerRef.current !== null) {
-      window.clearTimeout(sensorSleepTimerRef.current);
-    }
-    sensorSleepTimerRef.current = window.setTimeout(() => {
-      sleepSensoryHardwareRef.current();
-    }, SENSOR_IDLE_TIMEOUT_MS);
-
-    const startVoicePipeline = () => {
-      if (!shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now())) return;
-      voiceLoopEnabledRef.current = true;
-      if (!isListeningRef.current && !recognitionRef.current && !nativeListeningActiveRef.current) {
-        micPermissionBlockedRef.current = false;
-        speechEngineOfflineBlockedRef.current = false;
-        speechRestartBackoffMsRef.current = 700;
-        startPassiveListeningRef.current();
-      }
-      // Only open Web Audio mic analyser when NativeSpeech isn't actively holding Android's Audio HAL
-      if (!isNativeSpeechSupported() || nativeSpeechUnavailableRef.current) {
-        window.setTimeout(() => {
-          if (!micAnalyserBlockedRef.current && shouldKeepSensorsAwake(lastTouchAtRef.current, Date.now())) {
-            void startMicAnalyser();
-          }
-        }, 280);
-      }
-    };
-
-    if (!camera.isActive) {
-      const silent = cameraErrorShownRef.current;
-      cameraErrorShownRef.current = true;
-      void camera.startCamera(silent).finally(startVoicePipeline);
-    } else {
-      startVoicePipeline();
-    }
-  }, [ambientLabel, camera, wakeLock]);
+  }, [ambientLabel, camera.ambientLuma, camera.isActive, refreshSensorAwakeWindow, wakeLock]);
 
   const handleTouchSense = useCallback(
-    (action: TactileAction, fromScreenTouch = true) => {
+    (action: TactileAction, touchXNorm: number | null = null, fromScreenTouch = true) => {
       if (fromScreenTouch) {
         wakeSensorsOnTouch();
       } else {
@@ -1008,18 +1513,253 @@ export default function App() {
       }
 
       const next = applyInteraction(companionRef.current, action);
-      setCompanion(next);
-      if (action === 'stroke') {
+      const nextBehavior = selectBehaviorForTouch({
+        action,
+        emotion: next.emotion,
+        prev: characterBehaviorRef.current,
+        touchXNorm,
+        now: Date.now(),
+        cycle: characterCycleRef.current++,
+      });
+      characterBehaviorRef.current = nextBehavior;
+      setCharacterBehavior(nextBehavior);
+
+      const adaptedLine = adaptStatusLineForForm(next.statusLine, nextBehavior.form);
+      setCompanion({ ...next, statusLine: adaptedLine });
+
+      if (action === 'stroke' && nextBehavior.form !== 'kitty') {
         playPurrSound(!isAudioMutedRef.current);
       } else {
-        playRobotSfx(emotionToSfx(next.emotion), !isAudioMutedRef.current);
+        playCharacterFormSfx(nextBehavior.form, next.emotion, !isAudioMutedRef.current);
+      }
+
+      if (!isAudioMutedRef.current && (fromScreenTouch || hasUserGestureRef.current)) {
+        const now = Date.now();
+        if (action === 'stroke') {
+          if (now - lastStrokeVoiceAtRef.current > 4500) {
+            lastStrokeVoiceAtRef.current = now;
+            speakAutonomously(adaptedLine, next.emotion, next.emotion, nextBehavior.form);
+          }
+        } else if (action !== 'poke' || next.emotion !== 'surprised' || next.pokeStreak === 1) {
+          speakAutonomously(adaptedLine, next.emotion, next.emotion, nextBehavior.form);
+        }
       }
     },
-    [wakeSensorsOnTouch],
+    [speakAutonomously, wakeSensorsOnTouch],
   );
 
+  const handleSelectForm = useCallback(
+    (form: CharacterForm) => {
+      hasUserGestureRef.current = true;
+      unlockAudioContext();
+      if (isListeningRef.current || voiceLoopEnabledRef.current || camera.isActive) {
+        refreshSensorAwakeWindow();
+      }
+
+      const prev = characterBehaviorRef.current;
+      const nextBehavior: CharacterBehaviorState = {
+        ...prev,
+        form,
+        action: form === 'visor' ? 'stand' : form === 'bunny' ? 'hop' : 'walk',
+        targetX: form === 'visor' ? 0 : prev.stageX >= 0 ? -74 : 74,
+        facing: prev.stageX >= 0 ? -1 : 1,
+        startedAt: Date.now(),
+        expiresAt: null,
+        manualLock: form !== 'visor',
+        triggerSource: 'manual',
+        burstKey: prev.burstKey + 1,
+      };
+      characterBehaviorRef.current = nextBehavior;
+      setCharacterBehavior(nextBehavior);
+
+      const nextEmotion: EmotionType = form === 'visor' ? 'happy' : 'excited';
+      const line =
+        form === 'visor'
+          ? 'Cling! Pipo balik ke wajah OLED biasa~'
+          : form === 'kitty'
+            ? 'Meong~ Halo! Pipo jadi kucing mungil yang manja!'
+            : form === 'bunny'
+              ? 'Hop hop~ Pipo jadi kelinci lincah sekarang!'
+              : 'Yey! Pipo jadi anak kecil imut yang ceria nih!';
+
+      setCompanion((p) => ({
+        ...p,
+        emotion: nextEmotion,
+        lastInteractionAt: Date.now(),
+        statusLine: line,
+      }));
+      playCharacterFormSfx(form, nextEmotion, !isAudioMutedRef.current);
+      if (!isAudioMutedRef.current) {
+        speakAutonomously(line, nextEmotion, form === 'visor' ? 'idle' : 'happy', form);
+      }
+    },
+    [camera.isActive, refreshSensorAwakeWindow, speakAutonomously],
+  );
+
+  // Explicit "Kamera" button handler so camera only turns on when requested
+  const handleToggleCamera = useCallback(() => {
+    hasUserGestureRef.current = true;
+    unlockAudioContext();
+
+    if (wakeLock.supported && !wakeLock.active) {
+      void wakeLock.enable();
+    }
+
+    const activeForm = characterBehaviorRef.current.form;
+    if (camera.isActive) {
+      camera.stopCamera();
+      const line = adaptStatusLineForForm(
+        'Kamera Pipo dimatikan dulu biar lebih hemat & privasi terjaga~',
+        activeForm,
+      );
+      setCompanion((prev) => ({
+        ...prev,
+        emotion: 'shy',
+        lastInteractionAt: Date.now(),
+        statusLine: line,
+      }));
+      playCharacterFormSfx(activeForm, 'shy', !isAudioMutedRef.current);
+      return;
+    }
+
+    refreshSensorAwakeWindow();
+    cameraErrorShownRef.current = true;
+    void camera.startCamera(false).then((ok) => {
+      if (ok) {
+        refreshSensorAwakeWindow();
+        const formNow = characterBehaviorRef.current.form;
+        const line = adaptStatusLineForForm(
+          'Kamera Pipo aktif! Lambaikan tangan atau senyum di depan layar~',
+          formNow,
+        );
+        setCompanion((prev) => ({
+          ...prev,
+          emotion: 'curious',
+          lastInteractionAt: Date.now(),
+          statusLine: line,
+        }));
+        playCharacterFormSfx(formNow, 'curious', !isAudioMutedRef.current);
+      }
+    });
+  }, [camera, refreshSensorAwakeWindow, wakeLock]);
+
+  // Explicit "Bicara" button handler (push-to-talk / interrupt speech / submit recorded voice)
+  const handleTalkClick = useCallback(() => {
+    hasUserGestureRef.current = true;
+    refreshSensorAwakeWindow();
+    unlockAudioContext();
+
+    if (wakeLock.supported && !wakeLock.active) {
+      void wakeLock.enable();
+    }
+
+    // If Pipo is currently speaking, stop speech and listen immediately
+    if (isSpeakingRef.current) {
+      stopActiveSpeech();
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+    }
+
+    // If already listening, either flush MediaRecorder audio or stop listening cleanly
+    if (isListeningRef.current) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        if (vadTimerRef.current !== null) {
+          window.clearInterval(vadTimerRef.current);
+          vadTimerRef.current = null;
+        }
+        isListeningRef.current = false;
+        setIsListening(false);
+        cancelRecorderRef.current = false;
+        submitOnRecorderStopRef.current = true;
+        mediaRecorderRef.current.stop();
+        return;
+      }
+
+      voiceLoopEnabledRef.current = false;
+      stopPassiveListening();
+      setCompanion((prev) =>
+        prev.emotion === 'listening'
+          ? { ...prev, emotion: 'idle', statusLine: 'Ketuk Bicara kapan aja kalau mau ngobrol lagi~' }
+          : prev,
+      );
+      return;
+    }
+
+    // Start fresh listening session
+    micPermissionBlockedRef.current = false;
+    speechRestartBackoffMsRef.current = 700;
+    voiceLoopEnabledRef.current = true;
+    setNoticeText(null);
+    const activeForm = characterBehaviorRef.current.form;
+    setCompanion((prev) => ({
+      ...prev,
+      emotion: 'listening',
+      statusLine: adaptStatusLineForForm('Silakan bicara, Pipo dengerin nih...', activeForm),
+    }));
+    playCharacterFormSfx(activeForm, 'curious', !isAudioMutedRef.current);
+    startPassiveListeningRef.current();
+  }, [refreshSensorAwakeWindow, stopPassiveListening, wakeLock]);
+
+  // Text talk fallback & quick chat handler (clears visible input, outputs reply only)
+  const handleSendText = useCallback(
+    (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      hasUserGestureRef.current = true;
+      unlockAudioContext();
+      if (isListeningRef.current || voiceLoopEnabledRef.current || camera.isActive) {
+        refreshSensorAwakeWindow();
+      }
+
+      if (isSpeakingRef.current) {
+        stopActiveSpeech();
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+      }
+
+      if (handleVoiceCommand(clean)) {
+        return;
+      }
+
+      void runSmartInteractRef.current({
+        transcript: clean,
+        trigger: 'text',
+      });
+    },
+    [camera.isActive, handleVoiceCommand, refreshSensorAwakeWindow],
+  );
+
+  // Voice output mute/unmute toggle
+  const handleToggleMute = useCallback(() => {
+    hasUserGestureRef.current = true;
+    unlockAudioContext();
+    setIsAudioMuted((prev) => {
+      const nextMuted = !prev;
+      isAudioMutedRef.current = nextMuted;
+      const activeForm = characterBehaviorRef.current.form;
+      if (nextMuted) {
+        stopActiveSpeech();
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        setCompanion((c) => ({
+          ...c,
+          emotion: c.emotion === 'speaking' ? 'idle' : c.emotion,
+          statusLine: 'Suara Pipo dimatikan dulu ya~',
+        }));
+      } else {
+        const line = adaptStatusLineForForm('Hore! Suara Pipo nyala lagi!', activeForm);
+        playCharacterFormSfx(activeForm, 'happy', true);
+        setCompanion((c) => ({
+          ...c,
+          statusLine: line,
+        }));
+      }
+      return nextMuted;
+    });
+  }, []);
+
   useShakeDetector(true, () => {
-    handleTouchSense('shake', false);
+    handleTouchSense('shake', null, false);
   });
 
   return (
@@ -1027,13 +1767,9 @@ export default function App() {
       name={companion.name}
       emotion={companion.emotion}
       statusLine={companion.statusLine}
-      lastHeardText={lastHeardText}
       weatherSummary={ambientLabel}
       mood={companion.mood}
       energy={companion.energy}
-      affection={companion.affection}
-      memoryTrait={companion.emotionalMemory?.dominantTrait ?? 'ceria'}
-      memoryTrust={companion.emotionalMemory?.trustLevel ?? 68}
       battery={battery}
       cameraVideoRef={camera.videoRef}
       isCameraActive={camera.isActive}
@@ -1042,12 +1778,17 @@ export default function App() {
       activeGesture={camera.activeGesture}
       isListening={isListening}
       isSpeaking={isSpeaking}
-      isThinking={false}
+      isThinking={isThinking}
       isAudioMuted={isAudioMuted}
-      wakeLockActive={wakeLock.active}
       noticeText={noticeText || camera.error}
+      characterBehavior={characterBehavior}
+      onSelectForm={handleSelectForm}
+      onToggleCamera={handleToggleCamera}
       onTouchSense={handleTouchSense}
       onTouchWake={wakeSensorsOnTouch}
+      onTalkClick={handleTalkClick}
+      onSendText={handleSendText}
+      onToggleMute={handleToggleMute}
     />
   );
 }

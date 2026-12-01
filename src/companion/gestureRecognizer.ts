@@ -1,6 +1,6 @@
 import type { MotionAnalysis } from './emotionEngine';
 
-export type CameraGesture = 'wave' | 'cover';
+export type CameraGesture = 'wave' | 'cover' | 'peekaboo';
 
 export interface LumaStats {
   meanLuma: number;
@@ -20,6 +20,7 @@ export interface GestureTrackerState {
   motionSamples: GestureSamplePoint[];
   lastWaveAt: number | null;
   lastCoverAt: number | null;
+  lastPeekabooAt?: number | null;
 }
 
 export const INITIAL_GESTURE_TRACKER_STATE: GestureTrackerState = {
@@ -30,6 +31,7 @@ export const INITIAL_GESTURE_TRACKER_STATE: GestureTrackerState = {
   motionSamples: [],
   lastWaveAt: null,
   lastCoverAt: null,
+  lastPeekabooAt: null,
 };
 
 export interface GestureEvaluationResult {
@@ -156,7 +158,8 @@ export function countHorizontalOscillations(
 
 /**
  * Pure camera gesture recognizer:
- * - 'cover': lens is covered (dark & low-contrast sustained across >=3 frames) -> signal Mochi to nap.
+ * - 'cover': lens is covered (dark & low-contrast sustained across >=3 frames) -> signal Pipo to nap.
+ * - 'peekaboo': uncovering lens after sustained cover -> playful cilukba reaction.
  * - 'wave': horizontal hand wave oscillation (>=2 reversals within 2.4s) -> trigger greeting.
  */
 export function evaluateCameraGesture(
@@ -174,6 +177,7 @@ export function evaluateCameraGesture(
 ): GestureEvaluationResult {
   const waveCooldownMs = options.waveCooldownMs ?? 5500;
   const coverCooldownMs = options.coverCooldownMs ?? 8000;
+  const peekabooCooldownMs = 6500;
   const waveWindowMs = options.waveWindowMs ?? 2400;
   const width = options.width ?? 48;
   const height = options.height ?? 36;
@@ -214,18 +218,54 @@ export function evaluateCameraGesture(
         motionSamples: [],
         lastWaveAt: state.lastWaveAt,
         lastCoverAt: now,
+        lastPeekabooAt: state.lastPeekabooAt ?? null,
       },
     };
   }
 
-  // Update adaptive background luma when uncovered
+  // Detect peekaboo when uncovering lens after a sustained cover (>=3 dark frames)
+  const peekabooCooldownReady =
+    state.lastPeekabooAt === null ||
+    state.lastPeekabooAt === undefined ||
+    now - state.lastPeekabooAt >= peekabooCooldownMs;
+  if (
+    !looksCoveredFrame &&
+    state.darkStreak >= 3 &&
+    stats.meanLuma >= 38 &&
+    peekabooCooldownReady
+  ) {
+    return {
+      gesture: 'peekaboo',
+      isCovered: false,
+      stats,
+      nextState: {
+        sawUncoveredSample: nextSawUncovered,
+        baselineMeanLuma: nextBaseline,
+        darkStreak: 0,
+        bgLuma: currLuma.length === width * height ? Float32Array.from(currLuma) : state.bgLuma,
+        motionSamples: [],
+        lastWaveAt: state.lastWaveAt,
+        lastCoverAt: state.lastCoverAt,
+        lastPeekabooAt: now,
+      },
+    };
+  }
+
+  // Update adaptive background luma when uncovered (adaptive diffThreshold helps dim rooms)
+  const adaptiveDiffThreshold = Math.max(12, Math.min(22, Math.round(stats.meanLuma * 0.24)));
   let nextBg = state.bgLuma;
   let fgMotion: MotionAnalysis | null = null;
   if (!looksCoveredFrame && currLuma.length === width * height) {
     if (!state.bgLuma || state.bgLuma.length !== currLuma.length) {
       nextBg = Float32Array.from(currLuma);
     } else {
-      fgMotion = computeForegroundCentroid(state.bgLuma, currLuma, width, height);
+      fgMotion = computeForegroundCentroid(
+        state.bgLuma,
+        currLuma,
+        width,
+        height,
+        adaptiveDiffThreshold,
+      );
       nextBg = new Float32Array(currLuma.length);
       for (let i = 0; i < currLuma.length; i++) {
         nextBg[i] = state.bgLuma[i] * 0.88 + currLuma[i] * 0.12;
@@ -268,6 +308,7 @@ export function evaluateCameraGesture(
           motionSamples: [],
           lastWaveAt: now,
           lastCoverAt: state.lastCoverAt,
+          lastPeekabooAt: state.lastPeekabooAt ?? null,
         },
       };
     }
@@ -287,6 +328,7 @@ export function evaluateCameraGesture(
       motionSamples: nextSamples,
       lastWaveAt: state.lastWaveAt,
       lastCoverAt: state.lastCoverAt,
+      lastPeekabooAt: state.lastPeekabooAt ?? null,
     },
   };
 }

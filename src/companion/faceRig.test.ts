@@ -107,3 +107,38 @@ test('strokeLean shifts head toward touch coordinates and closes eyes blissfully
   assert.ok(leaningLeftDown.headTiltDeg < -8);
 });
 
+test('isSpeaking preserves active disgusted, angry, and pout expressions while animating mouthOpen', () => {
+  const vomitSpeak = computeFaceRigFrame({
+    emotion: 'disgusted',
+    timeSec: 0.6,
+    blinkAmount: 0,
+    isSpeaking: true,
+    speakingAmplitude: 0.8,
+  });
+  assert.ok(vomitSpeak.vomitPhase > 0);
+  assert.ok(vomitSpeak.mouthOpen > 0.7);
+  assert.ok(vomitSpeak.leftBrowAngle > 10);
+
+  const angrySpeak = computeFaceRigFrame({
+    emotion: 'angry',
+    timeSec: 0.5,
+    blinkAmount: 0,
+    isSpeaking: true,
+    speakingAmplitude: 0.85,
+  });
+  assert.ok(angrySpeak.angerMarkScale > 0.7);
+  assert.ok(angrySpeak.leftBrowAngle > 15);
+  assert.ok(angrySpeak.mouthOpen > 0.7);
+
+  const poutSpeak = computeFaceRigFrame({
+    emotion: 'pout',
+    timeSec: 0.5,
+    blinkAmount: 0,
+    isSpeaking: true,
+    speakingAmplitude: 0.75,
+  });
+  assert.ok(poutSpeak.cheekPuff > 0.7);
+  assert.ok(poutSpeak.mouthCurve < -0.5);
+  assert.ok(poutSpeak.mouthOpen > 0.65);
+});
+

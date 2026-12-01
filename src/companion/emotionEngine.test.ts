@@ -169,6 +169,13 @@ test('parseHandsFreeVoiceCommand recognizes natural button-free Indonesian voice
   assert.equal(parseHandsFreeVoiceCommand('Pipo bangun!'), 'wake');
   assert.equal(parseHandsFreeVoiceCommand('buka mata'), 'camera_on');
   assert.equal(parseHandsFreeVoiceCommand('tutup mata'), 'camera_off');
+  assert.equal(parseHandsFreeVoiceCommand('Pipo jadi kucing'), 'form_kitty');
+  assert.equal(parseHandsFreeVoiceCommand('jadi kelinci'), 'form_bunny');
+  assert.equal(parseHandsFreeVoiceCommand('ubah ke anak kecil'), 'form_kid');
+  assert.equal(parseHandsFreeVoiceCommand('kembali ke wajah'), 'form_visor');
+  assert.equal(parseHandsFreeVoiceCommand('ayo lari'), 'action_run');
+  assert.equal(parseHandsFreeVoiceCommand('Pipo jalan-jalan dong'), 'action_walk');
+  assert.equal(parseHandsFreeVoiceCommand('Hari ini aku lihat kucing lucu banget lho Pipo'), null);
   assert.equal(parseHandsFreeVoiceCommand('Hari ini cuaca cerah banget ya Pipo'), null);
 });
 

@@ -21,7 +21,7 @@ export default defineConfig(() => {
           description: 'Ubah HP Android menjadi Desktop AI interaktif dengan emosi hidup seperti robot EMO.',
           theme_color: '#0B0D10',
           background_color: '#0B0D10',
-          display: 'standalone',
+          display: 'fullscreen',
           orientation: 'any',
           start_url: '/',
           scope: '/',

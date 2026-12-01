@@ -90,7 +90,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "9ae1eec17b28268be48c9f71af65ece3"
   }, {
     "url": "index.html",
-    "revision": "cd623affcde501ce1c5f542e81774248"
+    "revision": "e93c24ae3bca3f1ae2104d4392fc09cd"
   }, {
     "url": "icon.svg",
     "revision": "4b96083fcf7ce4787783bc26089800d3"
@@ -98,10 +98,10 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "url": "apple-touch-icon.png",
     "revision": "1fcde8372c5c81521c85c6c43f8aac35"
   }, {
-    "url": "assets/index-D29ZH3m1.js",
+    "url": "assets/index-qQj6nNx7.js",
     "revision": null
   }, {
-    "url": "assets/index-Ba0xyxNp.css",
+    "url": "assets/index-BIbZddAR.css",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",
@@ -120,7 +120,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "25c2e47cd78dc8aad8cff40c01bff833"
   }, {
     "url": "manifest.webmanifest",
-    "revision": "270dd75dd59e10d3b477af1ff7d7a212"
+    "revision": "9158f14b9e6c2f125adc27b655d26250"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));

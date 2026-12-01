@@ -5,6 +5,7 @@ import {
   type CompanionState,
   type EmotionType,
 } from './emotionEngine';
+import type { OfflineVisionSnapshot } from './offlineVision';
 
 export interface OfflineInteractInput {
   transcript?: string;
@@ -15,6 +16,7 @@ export interface OfflineInteractInput {
   cameraActive: boolean;
   ambientLuma?: number | null; // 0..255 local room brightness
   motionRatio?: number;
+  visionSnapshot?: OfflineVisionSnapshot | null;
   batteryLevel: number | null;
   batteryCharging: boolean;
   recentReplies?: string[];
@@ -217,36 +219,80 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
       };
     }
 
-    // Surrounding / Camera / Light questions
-    if (/\b(lihat|kelihatan|kamera|sekitar|ruangan|gelap|terang)\b/.test(text)) {
+    // Surrounding / Camera / Light / Color / Presence questions (100% on-device vision)
+    if (/\b(lihat|kelihatan|kamera|sekitar|ruangan|gelap|terang|warna|deket|dekat|wajah|muka)\b/.test(text)) {
       if (!input.cameraActive) {
         return {
-          reply: 'Mata kamera Pipo lagi ketutup nih, bilang "Pipo buka mata" kalau mau aku lihat!',
+          reply: 'Mata kamera Pipo lagi ketutup nih, bilang "Pipo buka mata" atau sentuh layar ya!',
           emotion: 'curious',
           energyDelta: 0,
           affectionDelta: 2,
         };
       }
-      if (typeof input.ambientLuma === 'number') {
-        if (input.ambientLuma < 45) {
+      const vis = input.visionSnapshot;
+      const luma = vis?.ambientLuma ?? input.ambientLuma;
+
+      if (/\bwarna\b/.test(text) && vis) {
+        if (vis.dominantColor !== 'netral') {
           return {
-            reply: 'Di depan mataku ruangannya gelap banget nih, hati-hati ya!',
+            reply: `Mataku lihat warna ${vis.dominantColor} yang mencolok di depan kamera sekarang!`,
+            emotion: 'excited',
+            energyDelta: 0,
+            affectionDelta: 3,
+          };
+        }
+        return {
+          reply: 'Warnanya kelihatan lembut dan netral di depan mataku~ Coba tunjukin warna cerah!',
+          emotion: 'curious',
+          energyDelta: 0,
+          affectionDelta: 2,
+        };
+      }
+
+      if (typeof luma === 'number') {
+        if (luma < 45) {
+          return {
+            reply: vis?.personPresent
+              ? 'Ruangannya agak gelap nih, tapi Pipo masih bisa lihat siluetmu di depan meja!'
+              : 'Di depan mataku ruangannya gelap banget nih, hati-hati ya!',
             emotion: 'curious',
             energyDelta: 0,
             affectionDelta: 2,
           };
         }
-        if (input.ambientLuma > 180) {
+        if (luma > 180) {
           return {
-            reply: 'Ruangannya terang dan cerah banget di depan mataku!',
+            reply: vis?.personPresent
+              ? 'Wah terang banget! Pipo lihat kamu jelas banget di depan layar!'
+              : 'Ruangannya terang dan cerah banget di depan mataku!',
             emotion: 'happy',
             energyDelta: 1,
             affectionDelta: 2,
           };
         }
       }
+
+      if (vis?.personPresent) {
+        if (vis.proximity === 'close') {
+          return {
+            reply: 'Ihihi kamu deket banget sama kamera Pipo! Kelihatan jelas kok!',
+            emotion: 'love',
+            energyDelta: 0,
+            affectionDelta: 4,
+          };
+        }
+        const colorHint =
+          vis.dominantColor !== 'netral' ? ` Ada nuansa warna ${vis.dominantColor} juga!` : '';
+        return {
+          reply: `Pipo lihat kamu lagi di depan meja!${colorHint}`,
+          emotion: 'happy',
+          energyDelta: 0,
+          affectionDelta: 3,
+        };
+      }
+
       return {
-        reply: 'Pipo lihat kamu lagi di sekitar meja dengan cahaya yang nyaman!',
+        reply: 'Pipo lihat suasana di sekitar meja dengan cahaya yang nyaman!',
         emotion: 'happy',
         energyDelta: 0,
         affectionDelta: 3,
@@ -322,14 +368,30 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
     };
   }
 
-  // 2. Local offline camera vision events (driven by real pixel luma & motion analysis)
+  // 2. Local offline camera vision events (driven by real pixel luma, skin/face presence, color & motion)
+  const vis = input.visionSnapshot;
+  const effectiveLuma = vis?.ambientLuma ?? input.ambientLuma;
+
   if (input.trigger === 'camera_initial') {
-    if (typeof input.ambientLuma === 'number' && input.ambientLuma < 42) {
+    if (typeof effectiveLuma === 'number' && effectiveLuma < 42) {
       return {
-        reply: 'Mataku baru kebuka nih... eh ruangannya agak gelap ya?',
+        reply: vis?.personPresent
+          ? 'Mataku baru kebuka... agak gelap ya, tapi Pipo lihat ada kamu!'
+          : 'Mataku baru kebuka nih... eh ruangannya agak gelap ya?',
         emotion: 'curious',
         energyDelta: 0,
         affectionDelta: 1,
+      };
+    }
+    if (vis?.personPresent) {
+      return {
+        reply:
+          vis.proximity === 'close'
+            ? 'Yeay mataku kebuka! Halo kamu yang deket banget sama Pipo~'
+            : 'Mataku udah kebuka! Seneng langsung lihat kamu di depan meja~',
+        emotion: isWaspada ? 'shy' : 'happy',
+        energyDelta: 0,
+        affectionDelta: 3,
       };
     }
     return {
@@ -341,6 +403,22 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
   }
 
   if (input.trigger === 'camera_auto') {
+    if (vis?.lightingShift === 'brightened') {
+      return {
+        reply: 'Wah lampunya dinyalain ya! Langsung cerah banget di depan mataku!',
+        emotion: 'excited',
+        energyDelta: 1,
+        affectionDelta: 2,
+      };
+    }
+    if (vis?.lightingShift === 'darkened') {
+      return {
+        reply: 'Eh ruangannya tiba-tiba jadi redup... lampunya dimatiin ya?',
+        emotion: 'curious',
+        energyDelta: 0,
+        affectionDelta: 1,
+      };
+    }
     const motion = input.motionRatio ?? 0;
     if (motion >= 0.16) {
       return {
@@ -356,7 +434,29 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
         affectionDelta: 2,
       };
     }
-    if (typeof input.ambientLuma === 'number' && input.ambientLuma < 40) {
+    if (vis?.personPresent && vis.proximity === 'close') {
+      return {
+        reply: pickNonRepeating(
+          [
+            'Ihihi kamu deket banget sama Pipo, lagi ngintip ya?',
+            'Wah wajahmu kelihatan jelas banget dari sini!',
+          ],
+          recent,
+        ),
+        emotion: 'love',
+        energyDelta: 0,
+        affectionDelta: 3,
+      };
+    }
+    if (vis && vis.dominantColor !== 'netral') {
+      return {
+        reply: `Eh Pipo lihat warna ${vis.dominantColor} yang cerah di depan kamera!`,
+        emotion: 'curious',
+        energyDelta: 0,
+        affectionDelta: 2,
+      };
+    }
+    if (typeof effectiveLuma === 'number' && effectiveLuma < 40) {
       return {
         reply: 'Lampu ruangannya redup ya sekarang? Suasananya jadi tenang~',
         emotion: 'sleepy',
@@ -366,13 +466,18 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
     }
     return {
       reply: pickNonRepeating(
-        [
-          'Pipo lagi merhatiin suasana mejamu yang adem nih~',
-          'Hmm... lagi fokus apa nih di depan layar?',
-        ],
+        vis?.personPresent
+          ? [
+              'Pipo lagi merhatiin kamu di depan meja nih~ semangat ya!',
+              'Hehe asyik banget ditemenin kamu di depan layar!',
+            ]
+          : [
+              'Pipo lagi merhatiin suasana mejamu yang adem nih~',
+              'Hmm... lagi fokus apa nih di depan layar?',
+            ],
         recent,
       ),
-      emotion: 'curious',
+      emotion: vis?.personPresent ? 'happy' : 'curious',
       energyDelta: 0,
       affectionDelta: 1,
     };
@@ -399,9 +504,20 @@ export function evaluateOfflineInteraction(input: OfflineInteractInput): Offline
         affectionDelta: 2,
       };
     case 'camera_observation':
+      if (vis?.personPresent) {
+        return {
+          reply:
+            vis.dominantColor !== 'netral'
+              ? `Pipo senang lihat kamu dan warna ${vis.dominantColor} di sekitar meja!`
+              : 'Pipo masih setia jagain dan lihatin kamu di depan meja~',
+          emotion: 'love',
+          energyDelta: 0,
+          affectionDelta: 2,
+        };
+      }
       return {
         reply:
-          typeof input.ambientLuma === 'number' && input.ambientLuma < 45
+          typeof effectiveLuma === 'number' && effectiveLuma < 45
             ? 'Cahaya di sekitar agak redup nih, jaga matamu ya~'
             : 'Mejamu kelihatan rapi nih, Pipo senang jagain di sini!',
         emotion: 'curious',

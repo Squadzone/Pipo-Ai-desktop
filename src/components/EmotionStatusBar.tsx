@@ -30,6 +30,7 @@ interface EmotionStatusBarProps {
   energy: number;
   isCameraActive: boolean;
   isListening: boolean;
+  formLabel?: string;
 }
 
 const EMOTION_ICON_MAP: Record<EmotionType, LucideIcon> = {
@@ -61,6 +62,7 @@ export const EmotionStatusBar: React.FC<EmotionStatusBarProps> = ({
   energy,
   isCameraActive,
   isListening,
+  formLabel,
 }) => {
   const meta = EMOTION_META[emotion];
   const Icon = EMOTION_ICON_MAP[emotion] ?? Smile;
@@ -107,14 +109,14 @@ export const EmotionStatusBar: React.FC<EmotionStatusBarProps> = ({
               {meta.label}
             </motion.span>
           </AnimatePresence>
-          <span className="text-[10px] text-zinc-400 whitespace-nowrap flex items-center gap-1">
+          <span className="text-[10px] text-zinc-400 whitespace-nowrap truncate flex items-center gap-1">
             <span
-              className={`inline-block w-1.5 h-1.5 rounded-full ${
+              className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
                 sensorsAwake ? 'bg-cyan-400 animate-pulse' : 'bg-zinc-500'
               }`}
               aria-hidden="true"
             />
-            {sensorsAwake ? 'Sensor aktif' : 'Hemat daya'}
+            {formLabel ?? (sensorsAwake ? 'Sensor aktif' : 'Hemat daya')}
           </span>
         </div>
       </div>

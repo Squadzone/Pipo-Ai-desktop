@@ -81,6 +81,7 @@ export function computeFaceRigFrame(params: {
   timeSec: number;
   blinkAmount: number; // 0..1 smooth curve
   lowEnergyMode?: boolean;
+  isSpeaking?: boolean;
   speakingAmplitude?: number; // 0..1 real-time audio envelope
   speakingPitch?: number; // 0..1 normalized pitch centroid
   strokeLean?: { x: number; y: number } | null; // -1..1 touch position to lean into
@@ -93,6 +94,7 @@ export function computeFaceRigFrame(params: {
     timeSec: t,
     blinkAmount,
     lowEnergyMode = false,
+    isSpeaking = false,
     speakingAmplitude = 0,
     speakingPitch = 0.5,
     strokeLean = null,
@@ -415,6 +417,22 @@ export function computeFaceRigFrame(params: {
     }
     default:
       break;
+  }
+
+  // Layer live speech lip-sync ON TOP of the active emotion without overwriting eyes/brows/vomit/anger
+  if (isSpeaking && emotion !== 'speaking' && !strokeLean) {
+    const speechSyl = Math.abs(Math.sin(t * 7.8) * 0.65 + Math.sin(t * 13.4) * 0.35);
+    const speechEnergy =
+      speakingAmplitude > 0.03 ? Math.min(1, speakingAmplitude * 1.45) : speechSyl * 0.58;
+    if (emotion === 'disgusted') {
+      base.mouthOpen = clamp01(Math.max(base.mouthOpen, 0.48 + speechEnergy * 0.45));
+    } else if (emotion === 'sleepy') {
+      base.mouthOpen = clamp01(Math.max(base.mouthOpen, 0.1 + speechEnergy * 0.26));
+    } else {
+      base.headY -= speechEnergy * 2.1;
+      base.mouthOpen = clamp01(Math.max(base.mouthOpen, 0.16 + speechEnergy * 0.72));
+      base.mouthWidth = Math.max(base.mouthWidth, 0.76 + speakingPitch * 0.16);
+    }
   }
 
   // Lean head affectionately into where the stroke touch happens and close eyes

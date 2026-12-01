@@ -1,22 +1,41 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Battery, BatteryCharging } from 'lucide-react';
+import {
+  Battery,
+  BatteryCharging,
+  Camera,
+  CameraOff,
+  Mic,
+  Send,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   EMOTION_META,
-  MEMORY_TRAIT_LABELS,
   classifyVisorZone,
   computeEmotionNeonProfile,
   deriveSituationalBackdrop,
   formatClockParts,
   zoneToAction,
   type EmotionType,
-  type MemoryTrait,
   type TactileAction,
 } from '../companion/emotionEngine';
+import {
+  CHARACTER_ACTION_LABELS,
+  CHARACTER_FORM_META,
+  INITIAL_CHARACTER_BEHAVIOR,
+  INITIAL_CHARACTER_KINEMATICS,
+  stepCharacterKinematics,
+  type CharacterBehaviorState,
+  type CharacterForm,
+  type CharacterKinematicsFrame,
+} from '../companion/characterBehavior';
 import type { BatterySnapshot } from '../hooks/useDeviceSensors';
 import { computeFaceRigFrame, type FaceRigFrame } from '../companion/faceRig';
 import type { CameraGesture } from '../companion/gestureRecognizer';
 import { sampleAudioTelemetry, type AudioTelemetry } from '../companion/soundSynth';
+import { AnimatedCharacterForm } from './AnimatedCharacterForm';
 import { CircularAudioVisualizer, FaceExpressionOverlays } from './FaceExpressionOverlays';
 import { EmotionStatusBar } from './EmotionStatusBar';
 
@@ -24,13 +43,9 @@ interface SensoryVisorProps {
   name: string;
   emotion: EmotionType;
   statusLine: string;
-  lastHeardText: string | null;
   weatherSummary: string | null;
   mood: number;
   energy: number;
-  affection: number;
-  memoryTrait: MemoryTrait;
-  memoryTrust: number;
   battery: BatterySnapshot;
   cameraVideoRef: React.RefObject<HTMLVideoElement | null>;
   isCameraActive: boolean;
@@ -41,10 +56,15 @@ interface SensoryVisorProps {
   isSpeaking: boolean;
   isThinking: boolean;
   isAudioMuted: boolean;
-  wakeLockActive: boolean;
   noticeText: string | null;
-  onTouchSense: (action: TactileAction) => void;
+  characterBehavior?: CharacterBehaviorState;
+  onSelectForm?: (form: CharacterForm) => void;
+  onToggleCamera?: () => void;
+  onTouchSense: (action: TactileAction, touchXNorm?: number | null) => void;
   onTouchWake?: () => void;
+  onTalkClick?: () => void;
+  onSendText?: (text: string) => void;
+  onToggleMute?: () => void;
 }
 
 const EMPTY_TELEMETRY: AudioTelemetry = {
@@ -59,13 +79,9 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
   name,
   emotion,
   statusLine,
-  lastHeardText,
   weatherSummary,
   mood,
   energy,
-  affection,
-  memoryTrait,
-  memoryTrust,
   battery,
   cameraVideoRef,
   isCameraActive,
@@ -76,12 +92,18 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
   isSpeaking,
   isThinking,
   isAudioMuted,
-  wakeLockActive,
   noticeText,
+  characterBehavior = INITIAL_CHARACTER_BEHAVIOR,
+  onSelectForm,
+  onToggleCamera,
   onTouchSense,
   onTouchWake,
+  onTalkClick,
+  onSendText,
+  onToggleMute,
 }) => {
   const [now, setNow] = useState(() => new Date());
+  const [draftText, setDraftText] = useState('');
   const [pointerGaze, setPointerGaze] = useState<{ x: number; y: number } | null>(null);
   const [idleGaze, setIdleGaze] = useState({ x: 0, y: 0 });
   const [smoothGaze, setSmoothGaze] = useState({ x: 0, y: 0 });
@@ -93,6 +115,7 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
       lowEnergyMode: false,
     }),
   );
+  const [kinematics, setKinematics] = useState<CharacterKinematicsFrame>(INITIAL_CHARACTER_KINEMATICS);
   const [audioTelemetry, setAudioTelemetry] = useState<AudioTelemetry>(EMPTY_TELEMETRY);
   const [touchRipple, setTouchRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [strokeTarget, setStrokeTarget] = useState<{ x: number; y: number } | null>(null);
@@ -101,6 +124,8 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
   const targetGazeRef = useRef({ x: 0, y: 0 });
   const smoothGazeRef = useRef({ x: 0, y: 0 });
   const prevRigRef = useRef<FaceRigFrame | null>(null);
+  const prevKinematicsRef = useRef<CharacterKinematicsFrame | null>(null);
+  const characterBehaviorRef = useRef<CharacterBehaviorState>(characterBehavior);
   const emotionRef = useRef<EmotionType>(emotion);
   const isListeningRef = useRef(isListening);
   const isSpeakingRef = useRef(isSpeaking);
@@ -111,7 +136,9 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
   const didStrokeMoveRef = useRef(false);
   const strokeTargetRef = useRef<{ x: number; y: number } | null>(null);
   const strokeClearTimerRef = useRef<number | null>(null);
+  const touchRippleTimerRef = useRef<number | null>(null);
 
+  characterBehaviorRef.current = characterBehavior;
   emotionRef.current = emotion;
   isListeningRef.current = isListening;
   isSpeakingRef.current = isSpeaking;
@@ -120,6 +147,9 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
     return () => {
       if (strokeClearTimerRef.current !== null) {
         window.clearTimeout(strokeClearTimerRef.current);
+      }
+      if (touchRippleTimerRef.current !== null) {
+        window.clearTimeout(touchRippleTimerRef.current);
       }
     };
   }, []);
@@ -235,6 +265,7 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
         timeSec,
         blinkAmount,
         lowEnergyMode: lowEnergyRef.current,
+        isSpeaking: isSpeakingRef.current || activeEmotion === 'speaking',
         speakingAmplitude: telemetry.energy,
         speakingPitch: telemetry.pitchCentroid,
         strokeLean: strokeTargetRef.current,
@@ -244,6 +275,17 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
       });
       prevRigRef.current = nextRig;
       setRig(nextRig);
+
+      const nextKinematics = stepCharacterKinematics({
+        behavior: characterBehaviorRef.current,
+        prevFrame: prevKinematicsRef.current,
+        emotion: activeEmotion,
+        timeSec,
+        dt,
+        reducedMotion,
+      });
+      prevKinematicsRef.current = nextKinematics;
+      setKinematics(nextKinematics);
 
       rafId = window.requestAnimationFrame(loop);
     };
@@ -313,7 +355,8 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
 
     if (swipeDistanceRef.current > 34) {
       swipeDistanceRef.current = 0;
-      onTouchSense('stroke');
+      const { nx } = getNormalizedCoords(e.clientX, e.clientY);
+      onTouchSense('stroke', nx);
     }
   };
 
@@ -334,11 +377,20 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
     const rect = stageRef.current.getBoundingClientRect();
     const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const nx = relX * 2 - 1;
 
+    if (touchRippleTimerRef.current !== null) {
+      window.clearTimeout(touchRippleTimerRef.current);
+    }
     setTouchRipple({ x: relX * 100, y: relY * 100, key: Date.now() });
+    touchRippleTimerRef.current = window.setTimeout(() => {
+      touchRippleTimerRef.current = null;
+      setTouchRipple(null);
+    }, 420);
+
     onTouchWake?.();
     const zone = classifyVisorZone(relX, relY);
-    onTouchSense(zoneToAction(zone));
+    onTouchSense(zoneToAction(zone), nx);
   };
 
   const handleVisorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -698,6 +750,7 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
     const halfW = 22 * rig.mouthWidth;
     const openH = 26 * rig.mouthOpen;
     const curve = rig.mouthCurve;
+    const mouthSpeaking = isSpeaking || emotion === 'speaking';
 
     if (emotion === 'disgusted') {
       const waveA = Math.sin(rig.vomitPhase * 7.5) * 4;
@@ -724,7 +777,18 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
       );
     }
 
-    if (emotion === 'laughing' || (emotion === 'speaking' && rig.mouthOpen > 0.22)) {
+    const isPositiveSpeakingEmotion =
+      emotion === 'speaking' ||
+      emotion === 'happy' ||
+      emotion === 'excited' ||
+      emotion === 'proud' ||
+      emotion === 'love' ||
+      emotion === 'curious' ||
+      emotion === 'idle' ||
+      emotion === 'focus' ||
+      emotion === 'listening';
+
+    if (emotion === 'laughing' || (mouthSpeaking && rig.mouthOpen > 0.18 && isPositiveSpeakingEmotion)) {
       const topOffset = emotion === 'laughing' ? -6 : -3;
       const bottomY = my + topOffset + Math.max(10, openH * 1.15);
       return (
@@ -770,6 +834,39 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
           fill={accent}
           opacity="0.76"
         />
+      );
+    }
+
+    // Preserve angry, pout, grumpy, sad, scared, shy, thinking expressions while mouth opens to speak
+    if (mouthSpeaking && rig.mouthOpen > 0.16) {
+      const openRy = Math.max(5, rig.mouthOpen * 13);
+      const isFrown = curve < 0;
+      const cornerY = my + (isFrown ? 5 : 1);
+      const topCtrlY = my + (isFrown ? -5 : 2);
+      const botCtrlY = my + (isFrown ? 4 + openRy * 0.85 : openRy * 1.15);
+      return (
+        <g>
+          <path
+            d={`M ${mx - halfW * 0.86} ${cornerY} Q ${mx} ${topCtrlY} ${mx + halfW * 0.86} ${cornerY} Q ${mx} ${botCtrlY} ${mx - halfW * 0.86} ${cornerY} Z`}
+            fill="#0F172A"
+            stroke={accent}
+            strokeWidth={emotion === 'angry' ? 5.5 : 4.5}
+            strokeLinejoin="round"
+          />
+          {openRy > 7.5 && (
+            <ellipse
+              cx={mx}
+              cy={my + openRy * 0.52}
+              rx={Math.max(4, halfW * 0.34)}
+              ry={Math.max(2.2, openRy * 0.22)}
+              fill="#FB7185"
+              opacity="0.8"
+            />
+          )}
+          {emotion === 'pout' && (
+            <circle cx={mx - 4} cy={my + 16} r="3.2" fill={accent} opacity="0.62" />
+          )}
+        </g>
       );
     }
 
@@ -829,23 +926,6 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
     );
   };
 
-  const sensoryLabel = isAudioMuted
-    ? 'Mode diam'
-    : activeGesture === 'wave'
-      ? 'Lambaian tangan'
-      : activeGesture === 'cover'
-        ? 'Tidur siang'
-        : isCameraActive && motionDetected
-          ? 'Mengamati gerakan'
-          : isCameraActive && isListening
-            ? 'Melihat & mendengar'
-            : isCameraActive
-              ? 'Mata aktif'
-              : isListening
-                ? 'Mendengar'
-                : 'Hemat daya · Mandiri';
-
-  const memoryLabel = MEMORY_TRAIT_LABELS[memoryTrait];
   const showSpeakingWave = isSpeaking || emotion === 'speaking' || (audioTelemetry.hasLiveSignal && !isListening);
   const neon = computeEmotionNeonProfile({ emotion, mood, energy });
   const liveNeonIntensity = Math.min(
@@ -870,8 +950,8 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="relative min-h-viewport w-full bg-[#050608] text-zinc-100 safe-area-viewport flex flex-col select-none overflow-hidden">
-        <div className="relative flex-1 w-full flex flex-col justify-between p-3 sm:p-5">
+      <div className="relative h-dvh min-h-viewport w-full bg-[#050608] text-zinc-100 safe-area-viewport flex flex-col select-none overflow-hidden">
+        <div className="relative flex-1 w-full flex flex-col justify-between p-0 sm:p-3">
           {/* Global Subtle Retro OLED Grain & Scanline Overlay */}
           <div
             aria-hidden="true"
@@ -882,65 +962,21 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
             className="pointer-events-none fixed inset-0 z-40 oled-film-grain"
           />
 
-          {/* Top Minimal Button-Free Sensory HUD */}
-        <header className="w-full max-w-6xl mx-auto flex items-center justify-between gap-3 px-2 py-1 z-20">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-zinc-100 truncate">
-              {name}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className={`text-xs sm:text-sm font-medium truncate ${meta.glowClass}`}>
-              {meta.label}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600 hidden sm:inline">·</span>
-            <span className="text-xs text-cyan-300/80 hidden sm:inline truncate">
-              {sensoryLabel}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600 hidden md:inline">·</span>
-            <span className="text-xs text-zinc-400 hidden md:inline truncate" title={`Kepercayaan jangka panjang ${memoryTrust}%`}>
-              {memoryLabel}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="hidden lg:inline text-xs text-zinc-400 font-mono-tabular">
-              Mood {mood}% · Energi {energy}% · Dekat {affection}%
-            </span>
-
-            {wakeLockActive && (
-              <span className="hidden md:inline text-xs text-emerald-400/80">
-                Layar terjaga
-              </span>
-            )}
-
-            {battery.supported && battery.level !== null && (
-              <span className="flex items-center gap-1 text-xs font-mono-tabular text-zinc-300" title="Baterai Perangkat">
-                {battery.charging ? (
-                  <BatteryCharging className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                ) : (
-                  <Battery className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
-                )}
-                <span>{battery.level}%</span>
-              </span>
-            )}
-          </div>
-        </header>
-
-        {/* Main Full-Viewport Autonomous OLED Sensory Visor with Dynamic Emotion Neon Glow */}
-        <motion.main
-          ref={stageRef}
-          data-emotion={emotion}
-          data-neon-intensity={liveNeonIntensity.toFixed(2)}
-          data-neon-color={neon.colorHex}
-          animate={{
-            borderColor: neonBorderColor,
-            boxShadow: neonBoxShadow,
-          }}
-          transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
-          className="relative flex-1 w-full max-w-6xl mx-auto my-2 rounded-3xl border bg-[#07090D] oled-crt-vignette overflow-hidden flex flex-col items-center justify-between px-5 py-5 sm:px-8 sm:py-7"
-        >
-          {/* Ambient OLED Perimeter & Edge Neon Glow Layer */}
-          <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-3xl">
+          {/* Main Fullscreen Autonomous OLED Sensory Visor with Dynamic Emotion Neon Glow */}
+          <motion.main
+            ref={stageRef}
+            data-emotion={emotion}
+            data-neon-intensity={liveNeonIntensity.toFixed(2)}
+            data-neon-color={neon.colorHex}
+            animate={{
+              borderColor: neonBorderColor,
+              boxShadow: neonBoxShadow,
+            }}
+            transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
+            className="relative flex-1 w-full max-w-none sm:max-w-6xl mx-auto my-0 sm:my-1 rounded-none sm:rounded-3xl border-0 sm:border bg-[#07090D] oled-crt-vignette overflow-hidden flex flex-col items-center justify-between px-4 py-4 sm:px-8 sm:py-7"
+          >
+            {/* Ambient OLED Perimeter & Edge Neon Glow Layer */}
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-none sm:rounded-3xl">
             <motion.div
               className="absolute inset-0"
               animate={{ opacity: 0.3 + liveNeonIntensity * 0.7 }}
@@ -990,37 +1026,66 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
             onClick={handleVisorClick}
             onKeyDown={handleVisorKeyDown}
             aria-label={`Layar sentuh indera ${name}. Usap layar untuk mengelus, ketuk pipi untuk mencolek, atau ketuk dagu untuk menggelitik.`}
-            className="absolute inset-0 z-0 bg-transparent cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 rounded-3xl touch-none"
+            className="absolute inset-0 z-0 bg-transparent cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 rounded-none sm:rounded-3xl touch-none"
           />
 
-          {/* Touch Ripple Visual Feedback */}
+          {/* One-Shot Touch Ripple Feedback (auto-clears cleanly right after fading out) */}
           {touchRipple && (
-            <span
+            <motion.span
               key={touchRipple.key}
               aria-hidden="true"
+              initial={{ scale: 0.3, opacity: 0.45 }}
+              animate={{ scale: 1.45, opacity: 0 }}
+              transition={{ duration: 0.38, ease: 'easeOut' }}
               style={{
                 left: `${touchRipple.x}%`,
                 top: `${touchRipple.y}%`,
                 borderColor: accent,
               }}
-              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-16 h-16 rounded-full border-2 opacity-40 animate-ping z-10"
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-full border-2 z-10"
             />
           )}
 
-          {/* Top Centered Desk Clock & Top-Right Camera Lens */}
-          <div className="relative w-full flex items-start justify-center min-h-[64px] sm:min-h-[84px] z-10 pointer-events-none">
-            <div className="flex flex-col items-center text-center">
-              <div className="flex items-baseline justify-center gap-1.5">
-                <span className="font-mono-tabular text-3xl sm:text-5xl font-bold tracking-tight text-zinc-100">
-                  {clock.time}
-                </span>
-                <span className="font-mono-tabular text-sm sm:text-base text-zinc-500">
-                  {clock.seconds}
-                </span>
+          {/* Top Centered Desk Clock, Date & Battery Indicator + Top-Right Camera Lens */}
+          <div
+            className={`relative w-full flex items-start ${
+              isCameraActive ? 'justify-start sm:justify-center pr-20 sm:pr-0' : 'justify-center'
+            } min-h-[56px] sm:min-h-[76px] z-10 pointer-events-none`}
+          >
+            <div className="flex items-center justify-center gap-3 sm:gap-4">
+              <div className="flex flex-col items-center text-center">
+                <div className="flex items-baseline justify-center gap-1.5">
+                  <span className="font-mono-tabular text-3xl sm:text-5xl font-bold tracking-tight text-zinc-100">
+                    {clock.time}
+                  </span>
+                  <span className="font-mono-tabular text-sm sm:text-base text-zinc-500">
+                    {clock.seconds}
+                  </span>
+                </div>
+                <div className="flex items-center justify-center text-xs sm:text-sm text-zinc-400 mt-0.5">
+                  <span>{clock.dateLabel}</span>
+                </div>
               </div>
-              <div className="flex items-center justify-center text-xs sm:text-sm text-zinc-400 mt-0.5">
-                <span>{clock.dateLabel}</span>
-              </div>
+
+              {battery.supported && battery.level !== null && (
+                <div
+                  className="flex items-center gap-2 font-mono-tabular text-xs sm:text-sm text-zinc-300"
+                  aria-label={`Daya perangkat ${battery.level}%`}
+                >
+                  <span aria-hidden="true" className="h-7 w-px bg-white/10" />
+                  <span className="inline-flex items-center gap-1">
+                    {battery.charging ? (
+                      <BatteryCharging className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Battery
+                        className={`w-4 h-4 shrink-0 ${battery.level <= 20 ? 'text-rose-400' : 'text-zinc-400'}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{battery.level}%</span>
+                  </span>
+                </div>
+              )}
             </div>
 
             {isCameraActive && (
@@ -1159,7 +1224,7 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
                 </defs>
                 <ellipse cx="220" cy="148" rx="205" ry="118" fill="url(#sensoryGlow)" />
 
-                {/* Circular Music / Sound Frequency Visualizer around Pipo's face */}
+                {/* Circular Music / Sound Frequency Visualizer around Pipo's stage */}
                 <CircularAudioVisualizer
                   accent={accent}
                   audioTelemetry={audioTelemetry}
@@ -1167,77 +1232,121 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
                   isSpeaking={isSpeaking || emotion === 'speaking'}
                 />
 
-                {/* Articulated Anime Head / Face Rig Layer with OLED Phosphor Bloom */}
-                <g
-                  filter="url(#oledNeonPhosphor)"
-                  transform={`translate(${220 + rig.headX}, ${148 + rig.headY}) rotate(${rig.headTiltDeg}) scale(${rig.headSquashX}, ${rig.headSquashY}) translate(-220, -148)`}
-                >
-                  {/* Complex Motion Face Expression Overlays (proud, surprised, angry, love, etc.) */}
-                  <FaceExpressionOverlays
-                    emotion={emotion}
-                    accent={accent}
-                    rig={rig}
-                    audioTelemetry={audioTelemetry}
-                    isListening={isListening}
-                    isSpeaking={isSpeaking || emotion === 'speaking'}
-                  />
+                {(() => {
+                  const renderFaceElements = () => (
+                    <>
+                      <FaceExpressionOverlays
+                        emotion={emotion}
+                        accent={accent}
+                        rig={rig}
+                        audioTelemetry={audioTelemetry}
+                        isListening={isListening}
+                        isSpeaking={isSpeaking || emotion === 'speaking'}
+                      />
 
-                  {/* Dynamic anime blush & puffed cheeks */}
-                  {(rig.blushOpacity > 0.03 || rig.cheekPuff > 0.1) && (
-                    <g opacity={Math.max(rig.blushOpacity * 0.72, rig.cheekPuff * 0.36)}>
-                      <ellipse
-                        cx={108 + smoothGaze.x * 0.5}
-                        cy={186 + smoothGaze.y * 0.5}
-                        rx={18 + rig.cheekPuff * 10}
-                        ry={9 + rig.cheekPuff * 6}
-                        fill="#FB7185"
-                      />
-                      <ellipse
-                        cx={332 + smoothGaze.x * 0.5}
-                        cy={186 + smoothGaze.y * 0.5}
-                        rx={18 + rig.cheekPuff * 10}
-                        ry={9 + rig.cheekPuff * 6}
-                        fill="#FB7185"
-                      />
-                      {rig.blushOpacity > 0.35 && (
-                        <g stroke="#FDA4AF" strokeWidth="2.5" strokeLinecap="round" opacity={rig.blushOpacity * 0.85}>
-                          <line x1={96 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={102 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
-                          <line x1={105 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={111 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
-                          <line x1={114 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={120 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
-                          <line x1={320 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={326 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
-                          <line x1={329 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={335 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
-                          <line x1={338 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={344 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                      {/* Dynamic anime blush & puffed cheeks */}
+                      {(rig.blushOpacity > 0.03 || rig.cheekPuff > 0.1) && (
+                        <g opacity={Math.max(rig.blushOpacity * 0.72, rig.cheekPuff * 0.36)}>
+                          <ellipse
+                            cx={108 + smoothGaze.x * 0.5}
+                            cy={186 + smoothGaze.y * 0.5}
+                            rx={18 + rig.cheekPuff * 10}
+                            ry={9 + rig.cheekPuff * 6}
+                            fill="#FB7185"
+                          />
+                          <ellipse
+                            cx={332 + smoothGaze.x * 0.5}
+                            cy={186 + smoothGaze.y * 0.5}
+                            rx={18 + rig.cheekPuff * 10}
+                            ry={9 + rig.cheekPuff * 6}
+                            fill="#FB7185"
+                          />
+                          {rig.blushOpacity > 0.35 && (
+                            <g stroke="#FDA4AF" strokeWidth="2.5" strokeLinecap="round" opacity={rig.blushOpacity * 0.85}>
+                              <line x1={96 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={102 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                              <line x1={105 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={111 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                              <line x1={114 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={120 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                              <line x1={320 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={326 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                              <line x1={329 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={335 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                              <line x1={338 + smoothGaze.x * 0.5} y1={190 + smoothGaze.y * 0.5} x2={344 + smoothGaze.x * 0.5} y2={182 + smoothGaze.y * 0.5} />
+                            </g>
+                          )}
                         </g>
                       )}
-                    </g>
-                  )}
 
-                  {renderEye('left')}
-                  {renderEye('right')}
-                  {renderBrow('left')}
-                  {renderBrow('right')}
-                  {renderMouth()}
+                      {renderEye('left')}
+                      {renderEye('right')}
+                      {renderBrow('left')}
+                      {renderBrow('right')}
+                      {renderMouth()}
 
-                  {/* Anime sleep breath bubble + Zzz */}
-                  {emotion === 'sleepy' && (
-                    <>
-                      <circle
-                        cx={236}
-                        cy={208 - rig.sleepBreath * 4}
-                        r={6 + rig.sleepBreath * 7}
-                        fill={accent}
-                        fillOpacity="0.16"
-                        stroke={accent}
-                        strokeWidth="2.5"
-                        opacity="0.82"
-                      />
-                      <g className="animate-zzz" fill={accent} fontFamily="var(--font-display)" fontWeight="700">
-                        <text x="342" y="88" fontSize="24">Z</text>
-                        <text x="366" y="64" fontSize="17" opacity="0.75">z</text>
-                      </g>
+                      {/* Anime sleep breath bubble + Zzz */}
+                      {emotion === 'sleepy' && (
+                        <>
+                          <circle
+                            cx={236}
+                            cy={208 - rig.sleepBreath * 4}
+                            r={6 + rig.sleepBreath * 7}
+                            fill={accent}
+                            fillOpacity="0.16"
+                            stroke={accent}
+                            strokeWidth="2.5"
+                            opacity="0.82"
+                          />
+                          <g className="animate-zzz" fill={accent} fontFamily="var(--font-display)" fontWeight="700">
+                            <text x="342" y="88" fontSize="24">Z</text>
+                            <text x="366" y="64" fontSize="17" opacity="0.75">z</text>
+                          </g>
+                        </>
+                      )}
                     </>
-                  )}
-                </g>
+                  );
+
+                  const visorOpacity = Math.max(0, 1 - kinematics.morphBlend);
+                  const visorShrink = 1 - kinematics.morphBlend * 0.35;
+
+                  return (
+                    <>
+                      {/* Morph sparkle burst halo when transforming */}
+                      {characterBehavior.burstKey > 0 && kinematics.form !== 'visor' && (
+                        <motion.ellipse
+                          key={characterBehavior.burstKey}
+                          cx={220 + kinematics.stageX}
+                          cy={152}
+                          rx={92}
+                          ry={64}
+                          fill="none"
+                          stroke={accent}
+                          strokeWidth="2.5"
+                          initial={{ scale: 0.5, opacity: 0.72 }}
+                          animate={{ scale: 1.35, opacity: 0 }}
+                          transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
+                        />
+                      )}
+
+                      {/* Classic OLED Face Visor Layer (fades smoothly during morph into animal/child body) */}
+                      {visorOpacity > 0.02 && (
+                        <g
+                          opacity={visorOpacity}
+                          filter="url(#oledNeonPhosphor)"
+                          transform={`translate(${220 + rig.headX}, ${148 + rig.headY}) rotate(${rig.headTiltDeg}) scale(${rig.headSquashX * visorShrink}, ${rig.headSquashY * visorShrink}) translate(-220, -148)`}
+                        >
+                          {renderFaceElements()}
+                        </g>
+                      )}
+
+                      {/* Articulated Cute Animal / Chibi Child Form (walk, run, hop, wave, nuzzle, curl, stomp) */}
+                      {kinematics.morphBlend > 0.02 && (
+                        <AnimatedCharacterForm
+                          kinematics={kinematics}
+                          emotion={emotion}
+                          accent={accent}
+                          renderHeadFace={renderFaceElements}
+                        />
+                      )}
+                    </>
+                  );
+                })()}
               </svg>
             </motion.div>
 
@@ -1284,30 +1393,174 @@ export const SensoryVisor: React.FC<SensoryVisorProps> = ({
               energy={energy}
               isCameraActive={isCameraActive}
               isListening={isListening}
+              formLabel={
+                characterBehavior.form !== 'visor'
+                  ? `${CHARACTER_FORM_META[characterBehavior.form].label} · ${CHARACTER_ACTION_LABELS[characterBehavior.action]}`
+                  : undefined
+              }
             />
+
+            {/* Compact Character Form Selector (44px+ touch targets) */}
+            {onSelectForm && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto mt-2 flex items-center justify-center gap-1.5 flex-wrap"
+                role="group"
+                aria-label={`Ubah wujud ${name}`}
+              >
+                <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0E14]/85 p-1">
+                  {(['visor', 'kitty', 'bunny', 'chibi_kid'] as const).map((formId) => {
+                    const active = characterBehavior.form === formId;
+                    return (
+                      <button
+                        key={formId}
+                        type="button"
+                        onClick={() => onSelectForm(formId)}
+                        aria-pressed={active}
+                        className={`min-h-[44px] min-w-[44px] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                          active
+                            ? 'bg-sky-400/20 text-sky-300 border border-sky-400/45'
+                            : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5 border border-transparent'
+                        }`}
+                      >
+                        {CHARACTER_FORM_META[formId].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Spoken Voice Subtitle & Pure Autonomous Interaction Hint (Zero Buttons/Inputs) */}
-          <div className="w-full max-w-xl flex flex-col items-center gap-2 z-10 pointer-events-none text-center">
-            {lastHeardText && (
-              <p className="text-xs text-zinc-400 italic truncate max-w-full">
-                &ldquo;{lastHeardText}&rdquo;
-              </p>
-            )}
+          {/* Spoken Voice Subtitle & Thumb-Friendly Bicara Dock (Output-only, input cleared) */}
+          <div className="w-full max-w-xl flex flex-col items-center gap-2.5 z-20 pointer-events-none text-center">
             <p className="text-sm sm:text-base font-medium text-zinc-100 text-balance leading-relaxed">
-              {isThinking && (emotion === 'thinking' || emotion === 'curious')
-                ? `${name} sedang mencerna...`
+              {isThinking
+                ? 'Sedang mencerna...'
                 : statusLine}
             </p>
 
             {noticeText && (
-              <p role="status" className="text-xs text-amber-300/85">
+              <p role="status" className="text-xs text-amber-300/90">
                 {noticeText}
               </p>
             )}
 
-            <p className="text-[11px] text-zinc-500/85 mt-1">
-              Usap layar · Elus dahi · Colek pipi · Gelitik dagu · Sentuh untuk mata &amp; suara
+            {(onTalkClick || onSendText || onToggleCamera || onToggleMute) && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = draftText.trim();
+                  if (!clean || !onSendText) return;
+                  setDraftText('');
+                  onSendText(clean);
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto w-full flex items-center gap-1.5 sm:gap-2 rounded-2xl border border-white/10 bg-[#0B0E14]/90 p-1.5 backdrop-blur-md shadow-xl"
+              >
+                {onTalkClick && (
+                  <button
+                    type="button"
+                    onClick={onTalkClick}
+                    aria-label={
+                      isListening
+                        ? 'Matikan mikrofon'
+                        : isSpeaking
+                          ? 'Hentikan suara Pipo dan mulai bicara'
+                          : 'Aktifkan mikrofon untuk bicara'
+                    }
+                    aria-pressed={isListening}
+                    className={`min-h-[44px] px-2.5 sm:px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                      isListening
+                        ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                        : isSpeaking
+                          ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                          : 'bg-sky-400 hover:bg-sky-300 text-slate-950'
+                    }`}
+                  >
+                    {isListening ? (
+                      <Square className="w-3.5 h-3.5 shrink-0 fill-current" aria-hidden="true" />
+                    ) : isSpeaking ? (
+                      <Square className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Mic className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{isListening ? 'Mendengar' : isSpeaking ? 'Stop' : 'Bicara'}</span>
+                  </button>
+                )}
+
+                {onSendText && (
+                  <>
+                    <input
+                      type="text"
+                      value={draftText}
+                      onChange={(e) => setDraftText(e.target.value)}
+                      placeholder="Ketik obrolan..."
+                      aria-label={`Ketik pesan untuk bicara dengan ${name}`}
+                      className="flex-1 min-w-0 min-h-[44px] bg-transparent px-2 sm:px-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!draftText.trim() || isThinking}
+                      aria-label="Kirim pesan ke Pipo"
+                      className="min-h-[44px] min-w-[44px] px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-zinc-100 text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400"
+                    >
+                      <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span className="hidden sm:inline">Kirim</span>
+                    </button>
+                  </>
+                )}
+
+                {onToggleCamera && (
+                  <button
+                    type="button"
+                    onClick={onToggleCamera}
+                    aria-label={isCameraActive ? 'Matikan kamera' : 'Aktifkan kamera'}
+                    aria-pressed={isCameraActive}
+                    title={isCameraActive ? 'Matikan kamera' : 'Aktifkan kamera'}
+                    className={`min-h-[44px] min-w-[44px] px-2 sm:px-2.5 rounded-xl border flex items-center justify-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                      isCameraActive
+                        ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30'
+                        : 'border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {isCameraActive ? (
+                      <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <CameraOff className="w-4 h-4 shrink-0 text-zinc-400" aria-hidden="true" />
+                    )}
+                    <span className="hidden sm:inline">Kamera</span>
+                  </button>
+                )}
+
+                {onToggleMute && (
+                  <button
+                    type="button"
+                    onClick={onToggleMute}
+                    aria-label={isAudioMuted ? 'Aktifkan suara Pipo' : 'Matikan suara Pipo'}
+                    aria-pressed={!isAudioMuted}
+                    title={isAudioMuted ? 'Aktifkan suara' : 'Matikan suara'}
+                    className={`min-h-[44px] min-w-[44px] px-2 sm:px-2.5 rounded-xl border flex items-center justify-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-400 ${
+                      isAudioMuted
+                        ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                        : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                    }`}
+                  >
+                    {isAudioMuted ? (
+                      <VolumeX className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden sm:inline">Suara</span>
+                  </button>
+                )}
+              </form>
+            )}
+
+            <p className="text-[11px] text-zinc-500/85">
+              Ketuk Bicara, ketik pesan, atau usap &amp; sentuh layar
             </p>
           </div>
         </motion.main>

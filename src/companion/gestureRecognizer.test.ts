@@ -150,3 +150,22 @@ test('evaluateCameraGesture detects wave from moving hand pixels against backgro
 
   assert.equal(triggered, 'wave');
 });
+
+test('evaluateCameraGesture triggers peekaboo when lens uncovers after sustained cover', () => {
+  const brightFrame = makeLumaFrame(130, 24, 18, true);
+  const darkCoverFrame = makeLumaFrame(10, 24, 18, false);
+
+  let state = evaluateCameraGesture(INITIAL_GESTURE_TRACKER_STATE, brightFrame, null, 1000).nextState;
+  // Cover for 3 frames -> triggers 'cover'
+  state = evaluateCameraGesture(state, darkCoverFrame, null, 1200).nextState;
+  state = evaluateCameraGesture(state, darkCoverFrame, null, 1400).nextState;
+  const coverRes = evaluateCameraGesture(state, darkCoverFrame, null, 1600);
+  assert.equal(coverRes.gesture, 'cover');
+  state = coverRes.nextState;
+
+  // Uncover back to bright frame -> triggers 'peekaboo'
+  const peekabooRes = evaluateCameraGesture(state, brightFrame, null, 1900);
+  assert.equal(peekabooRes.gesture, 'peekaboo');
+  assert.equal(peekabooRes.isCovered, false);
+});
+

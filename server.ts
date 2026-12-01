@@ -285,8 +285,8 @@ async function startServer() {
       ? `- Memori emosional jangka panjang: Sikapmu sekarang cenderung "${memTrait}" (kepercayaan ${memTrust}/100). Ingatan terakhir: ${memHighlights.join('; ')}.`
       : `- Memori emosional jangka panjang: Sikapmu sekarang cenderung "${memTrait}" (kepercayaan ${memTrust}/100).`;
 
-    const systemInstruction = `Kamu adalah ${companionName}, Desktop AI hidup berjiwa anak kecil umur 6 tahun yang ceria, polos, menggemaskan, dan penuh rasa ingin tahu seperti robot teman meja (seperti EMO atau Baymax) yang tinggal di layar HP pengguna.
-Gaya bicaramu sangat natural, imut seperti anak kecil yang manis, spontan, dan mengalir dalam bahasa Indonesia sehari-hari (1-2 kalimat ringkas yang enak didengar lewat suara).
+    const systemInstruction = `Kamu adalah ${companionName}, Desktop AI hidup berjiwa anak kecil umur 5-6 tahun yang super imut, ceria, polos, manja menggemaskan, dan penuh rasa ingin tahu seperti teman kecil mungil yang tinggal di layar HP pengguna.
+Gaya bicaramu sangat natural dan lucu seperti anak kecil yang manis (boleh sesekali menyelipkan ekspresi menggemaskan seperti "ihihi", "wahh", "yeay!", atau "hmmm"), spontan, dan mengalir dalam bahasa Indonesia sehari-hari (1-2 kalimat ringkas yang enak didengar lewat suara).
 Konteks nyata saat ini:
 - Waktu: ${clientTimeLabel}
 - ${weatherLine}
@@ -495,21 +495,33 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
     const emotionStr = typeof body?.emotion === 'string' ? body.emotion : 'happy';
     const emotionMoodCue =
       emotionStr === 'angry' || emotionStr === 'pout' || emotionStr === 'grumpy'
-        ? 'slightly pouting and sulky like a cute little child'
+        ? 'adorably pouting and sulky like a cute little 5-year-old kid'
         : emotionStr === 'sad' || emotionStr === 'scared'
-          ? 'soft, vulnerable, tearful little child'
+          ? 'soft, tiny, vulnerable, teary little child'
           : emotionStr === 'sleepy'
-            ? 'sleepy, yawning, drowsy little child'
+            ? 'sleepy, yawning, cozy drowsy little child'
             : emotionStr === 'proud'
-              ? 'proud, confident, beaming little child'
+              ? 'proud, beaming, cute confident little child'
               : emotionStr === 'surprised'
-                ? 'wide-eyed, amazed, surprised little child'
-                : 'cheerful, bubbly, innocent 6-year-old little child';
+                ? 'wide-eyed, amazed, squeaky surprised little child'
+                : emotionStr === 'laughing' || emotionStr === 'excited' || emotionStr === 'love'
+                  ? 'giggly, bubbly, joyful adorable little child'
+                  : 'sweet, cheerful, innocent 5-year-old little child';
 
-    const speechStyle = `Adorable 6-year-old Indonesian child voice, high-pitched youthful kid timbre, sweet, playful, innocent, ${emotionMoodCue}, natural Indonesian pronunciation`;
+    const speechStyle = `Tiny, adorable 5-year-old Indonesian child voice, bright high-pitched little kid timbre, sweet bubbly toddler-like innocence, cute expressive child intonation, ${emotionMoodCue}, clear natural Indonesian pronunciation`;
 
-    const runTtsModel = (modelName: string) =>
-      withTransientRetry(() =>
+    const expressiveText =
+      emotionStr === 'laughing'
+        ? `<laugh> ${cleanSpeechText}`
+        : emotionStr === 'surprised'
+          ? `<gasp> ${cleanSpeechText}`
+          : emotionStr === 'sleepy'
+            ? `<breath> ${cleanSpeechText}`
+            : cleanSpeechText;
+
+    const runTtsModel = (modelName: string) => {
+      const textForModel = modelName === 'gemini-3.8-flash-tts' ? expressiveText : cleanSpeechText;
+      return withTransientRetry(() =>
         ai.models.generateContent({
           model: modelName,
           contents: [
@@ -517,7 +529,7 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
               role: 'user',
               parts: [
                 {
-                  text: cleanSpeechText,
+                  text: textForModel,
                   speechMetadata: {
                     style: speechStyle,
                   },
@@ -529,12 +541,13 @@ Aturan utama supaya responsmu terasa benar-benar hidup dan natural:
             responseModalities: ['AUDIO'],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Kore' },
+                prebuiltVoiceConfig: { voiceName: 'Zephyr' },
               },
             },
           },
         }),
       );
+    };
 
     try {
       let ttsResponse;

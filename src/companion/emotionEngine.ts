@@ -20,7 +20,7 @@ export type EmotionType =
   | 'scared'
   | 'focus';
 
-export type TactileAction = 'pet' | 'poke' | 'tickle' | 'shake' | 'wake' | 'wave' | 'cover' | 'stroke';
+export type TactileAction = 'pet' | 'poke' | 'tickle' | 'shake' | 'wake' | 'wave' | 'cover' | 'peekaboo' | 'stroke';
 
 export type VisorTouchZone = 'forehead' | 'left_cheek' | 'right_cheek' | 'chin';
 
@@ -532,6 +532,28 @@ export function applyInteraction(
         statusLine: 'Gelap nih... oke deh, Pipo tidur siang dulu ya~ Zzz...',
       };
     }
+    case 'peekaboo': {
+      const nextMemory = recordEmotionalMemory(
+        mem,
+        {
+          valence: 'positive',
+          weight: 4,
+          highlight: 'Main cilukba bareng Pipo lewat kamera',
+        },
+        now,
+      );
+      return {
+        ...state,
+        emotion: 'laughing',
+        mood: clampStat(state.mood + 9),
+        affection: clampStat(state.affection + 6),
+        pokeStreak: 0,
+        shakeStreak: 0,
+        lastInteractionAt: now,
+        emotionalMemory: nextMemory,
+        statusLine: 'Cilukba!! Hihihi ketemu lagi deh!',
+      };
+    }
   }
 }
 
@@ -814,14 +836,21 @@ export type HandsFreeVoiceCommand =
   | 'sleep'
   | 'wake'
   | 'camera_on'
-  | 'camera_off';
+  | 'camera_off'
+  | 'form_kitty'
+  | 'form_bunny'
+  | 'form_kid'
+  | 'form_visor'
+  | 'action_run'
+  | 'action_walk'
+  | 'action_hop';
 
 /**
  * Recognizes natural Indonesian hands-free voice commands so Pipo needs zero screen buttons.
  */
 export function parseHandsFreeVoiceCommand(transcript: string): HandsFreeVoiceCommand | null {
   const text = transcript.trim().toLowerCase();
-  if (!text || text.length > 48) return null;
+  if (!text || text.length > 56) return null;
 
   if (/\b(pipo\s+)?(diam|hening|bisu|jangan berisik|matikan suara)\b/.test(text)) {
     return 'mute';
@@ -840,6 +869,39 @@ export function parseHandsFreeVoiceCommand(transcript: string): HandsFreeVoiceCo
   }
   if (/\b(pipo\s+)?(tutup mata|matikan kamera)\b/.test(text)) {
     return 'camera_off';
+  }
+  if (
+    /^(pipo\s+)?(kucing|pus|meong)$/.test(text) ||
+    /\b(berubah\s+jadi|jadi|mode|bentuk|ubah\s+ke)\s+(kucing|pus|meong)\b/.test(text)
+  ) {
+    return 'form_kitty';
+  }
+  if (
+    /^(pipo\s+)?(kelinci|bunny)$/.test(text) ||
+    /\b(berubah\s+jadi|jadi|mode|bentuk|ubah\s+ke)\s+(kelinci|bunny)\b/.test(text)
+  ) {
+    return 'form_bunny';
+  }
+  if (
+    /^(pipo\s+)?(anak kecil|bocil|anak imut)$/.test(text) ||
+    /\b(berubah\s+jadi|jadi|mode|bentuk|ubah\s+ke)\s+(anak kecil|bocil|anak imut|manusia)\b/.test(text)
+  ) {
+    return 'form_kid';
+  }
+  if (
+    /^(pipo\s+)?(wajah|visor)$/.test(text) ||
+    /\b(kembali\s+ke|jadi|mode)\s+(wajah|visor|layar biasa)\b/.test(text)
+  ) {
+    return 'form_visor';
+  }
+  if (/^(pipo\s+)?(coba\s+|ayo\s+)?(lari|berlari|lari-lari)(\s+dong|\s+yuk)?$/.test(text)) {
+    return 'action_run';
+  }
+  if (/^(pipo\s+)?(coba\s+|ayo\s+)?(jalan|berjalan|jalan-jalan)(\s+dong|\s+yuk)?$/.test(text)) {
+    return 'action_walk';
+  }
+  if (/^(pipo\s+)?(coba\s+|ayo\s+)?(lompat|melompat|loncat)(\s+dong|\s+yuk)?$/.test(text)) {
+    return 'action_hop';
   }
   return null;
 }

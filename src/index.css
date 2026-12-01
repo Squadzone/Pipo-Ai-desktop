@@ -9,11 +9,13 @@
   }
 
   html,
-  body {
+  body,
+  #root {
+    height: 100%;
     font-family: var(--font-sans);
     background-color: #050608;
     color: #F4F4F5;
-    overscroll-behavior-y: contain;
+    overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
 

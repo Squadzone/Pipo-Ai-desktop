@@ -6,11 +6,22 @@ import {
   type CameraGesture,
   type GestureTrackerState,
 } from '../companion/gestureRecognizer';
+import { analyzeOfflineFrame, type OfflineVisionSnapshot } from '../companion/offlineVision';
 
 interface UseCameraVisionOptions {
   onPresenceWake?: (gaze: { x: number; y: number }) => void;
-  onAutoSceneCapture?: (info: { ambientLuma: number; motionRatio: number; isInitial: boolean }) => void;
+  onAutoSceneCapture?: (info: {
+    ambientLuma: number;
+    motionRatio: number;
+    isInitial: boolean;
+    visionSnapshot: OfflineVisionSnapshot;
+  }) => void;
   onGesture?: (gesture: CameraGesture) => void;
+}
+
+function hasLiveVideoTrack(stream: MediaStream | null): boolean {
+  if (!stream) return false;
+  return stream.getVideoTracks().some((t) => t.readyState === 'live');
 }
 
 export function useCameraVision({
@@ -24,12 +35,15 @@ export function useCameraVision({
   const [motionDetected, setMotionDetected] = useState(false);
   const [activeGesture, setActiveGesture] = useState<CameraGesture | null>(null);
   const [ambientLuma, setAmbientLuma] = useState<number | null>(null);
+  const [visionSnapshot, setVisionSnapshot] = useState<OfflineVisionSnapshot | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const isStartingRef = useRef(false);
   const stopRequestedRef = useRef(false);
   const prevLumaRef = useRef<Uint8ClampedArray | null>(null);
+  const prevSceneLumaRef = useRef<number | null>(null);
+  const visionSnapshotRef = useRef<OfflineVisionSnapshot | null>(null);
   const lastWakeRef = useRef(0);
   const lastSceneAnalyzedRef = useRef(0);
   const hasAnalyzedInitialFrameRef = useRef(false);
@@ -47,7 +61,10 @@ export function useCameraVision({
     stopRequestedRef.current = true;
     isStartingRef.current = false;
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
       streamRef.current = null;
     }
     if (videoRef.current) {
@@ -58,6 +75,8 @@ export function useCameraVision({
       gestureClearTimerRef.current = null;
     }
     prevLumaRef.current = null;
+    prevSceneLumaRef.current = null;
+    visionSnapshotRef.current = null;
     hasAnalyzedInitialFrameRef.current = false;
     gestureStateRef.current = INITIAL_GESTURE_TRACKER_STATE;
     napGraceUntilRef.current = 0;
@@ -66,6 +85,7 @@ export function useCameraVision({
     setMotionDetected(false);
     setActiveGesture(null);
     setAmbientLuma(null);
+    setVisionSnapshot(null);
   }, []);
 
   const captureJpegBase64 = useCallback((): string | null => {
@@ -85,9 +105,20 @@ export function useCameraVision({
   }, []);
 
   const startCamera = useCallback(async (silent = false) => {
-    if (streamRef.current) {
+    if (hasLiveVideoTrack(streamRef.current)) {
       setIsActive(true);
+      if (videoRef.current && videoRef.current.paused) {
+        void videoRef.current.play().catch(() => {});
+      }
       return true;
+    }
+    if (streamRef.current) {
+      // Clean up stale/ended stream before re-acquiring
+      streamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
+      streamRef.current = null;
     }
     if (isStartingRef.current) {
       return true;
@@ -127,10 +158,24 @@ export function useCameraVision({
         return false;
       }
 
+      // Guard against Android WebView / OS unexpectedly ending the camera track
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          if (streamRef.current === stream) {
+            streamRef.current = null;
+            setIsActive(false);
+            setMotionDetected(false);
+          }
+        };
+      });
+
       streamRef.current = stream;
       isStartingRef.current = false;
       hasAnalyzedInitialFrameRef.current = false;
       lastSceneAnalyzedRef.current = 0;
+      prevLumaRef.current = null;
+      prevSceneLumaRef.current = null;
+      visionSnapshotRef.current = null;
       gestureStateRef.current = INITIAL_GESTURE_TRACKER_STATE;
       napGraceUntilRef.current = 0;
       setActiveGesture(null);
@@ -166,7 +211,7 @@ export function useCameraVision({
     }
   }, [isActive]);
 
-  // Real-time motion eye tracking + immediate & continuous scene processing
+  // Real-time offline computer vision (gaze, presence, color, lighting shifts & gestures)
   useEffect(() => {
     if (!isActive) return;
 
@@ -180,7 +225,19 @@ export function useCameraVision({
 
     const intervalId = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+      if (!video) return;
+
+      if (!hasLiveVideoTrack(streamRef.current)) {
+        streamRef.current = null;
+        setIsActive(false);
+        return;
+      }
+
+      if (video.paused) {
+        void video.play().catch(() => {});
+      }
+
+      if (video.readyState < 2 || video.videoWidth === 0) return;
 
       const now = Date.now();
 
@@ -192,8 +249,11 @@ export function useCameraVision({
         currLuma[i] = Math.round(imgData[p] * 0.299 + imgData[p + 1] * 0.587 + imgData[p + 2] * 0.114);
       }
 
+      // Adaptive threshold lowers gracefully in dim indoor rooms
+      const roughMean = prevSceneLumaRef.current ?? 100;
+      const adaptiveMotionDiff = Math.max(14, Math.min(24, Math.round(roughMean * 0.24)));
       const analysis = prevLumaRef.current
-        ? computeMotionFromLuma(prevLumaRef.current, currLuma, sampleW, sampleH)
+        ? computeMotionFromLuma(prevLumaRef.current, currLuma, sampleW, sampleH, adaptiveMotionDiff, 0.02)
         : null;
 
       const gestureEval = evaluateCameraGesture(gestureStateRef.current, currLuma, analysis, now, {
@@ -201,16 +261,26 @@ export function useCameraVision({
         height: sampleH,
       });
       gestureStateRef.current = gestureEval.nextState;
-      setAmbientLuma(Math.round(gestureEval.stats.meanLuma));
+
+      const snap = analyzeOfflineFrame(imgData, sampleW, sampleH, {
+        prevAmbientLuma: prevSceneLumaRef.current,
+        isCovered: gestureEval.isCovered,
+        now,
+      });
+      prevSceneLumaRef.current = gestureEval.stats.meanLuma;
+      visionSnapshotRef.current = snap;
+      setVisionSnapshot(snap);
+      setAmbientLuma(snap.ambientLuma);
 
       // Immediately process the very first frame once the camera feed is live
       if (!hasAnalyzedInitialFrameRef.current) {
         hasAnalyzedInitialFrameRef.current = true;
         lastSceneAnalyzedRef.current = now;
         onAutoSceneCaptureRef.current?.({
-          ambientLuma: gestureEval.stats.meanLuma,
+          ambientLuma: snap.ambientLuma,
           motionRatio: 1,
           isInitial: true,
+          visionSnapshot: snap,
         });
       }
 
@@ -218,6 +288,8 @@ export function useCameraVision({
         lastSceneAnalyzedRef.current = now;
         if (gestureEval.gesture === 'cover') {
           napGraceUntilRef.current = now + 7000;
+        } else if (gestureEval.gesture === 'peekaboo') {
+          napGraceUntilRef.current = 0;
         }
         setActiveGesture(gestureEval.gesture);
         if (gestureClearTimerRef.current !== null) {
@@ -229,32 +301,50 @@ export function useCameraVision({
         onGestureRef.current?.(gestureEval.gesture);
       }
 
-      if (analysis) {
-        if (analysis.detected && !gestureEval.isCovered) {
-          setMotionDetected(true);
-          setCameraGaze({ x: analysis.gazeX * 14, y: analysis.gazeY * 8 });
-          if (now >= napGraceUntilRef.current && now - lastWakeRef.current > 10000) {
-            lastWakeRef.current = now;
-            onPresenceWakeRef.current?.({ x: analysis.gazeX * 14, y: analysis.gazeY * 8 });
-          }
-        } else {
-          setMotionDetected(false);
-        }
+      if (analysis && analysis.detected && !gestureEval.isCovered) {
+        setMotionDetected(true);
+        const targetX =
+          snap.personPresent && snap.faceGaze
+            ? analysis.gazeX * 0.7 + snap.faceGaze.x * 0.3
+            : analysis.gazeX;
+        const targetY =
+          snap.personPresent && snap.faceGaze
+            ? analysis.gazeY * 0.7 + snap.faceGaze.y * 0.3
+            : analysis.gazeY;
+        const gaze = { x: targetX * 14, y: targetY * 8 };
+        setCameraGaze(gaze);
 
-        // React naturally on device when scene changes (~22s cooldown), skipping dark covered frames
-        if (
-          !gestureEval.isCovered &&
-          now >= napGraceUntilRef.current &&
-          shouldTriggerAutoVision(analysis.motionRatio, now, lastSceneAnalyzedRef.current, 22000, 0.085)
-        ) {
-          lastSceneAnalyzedRef.current = now;
-          onAutoSceneCaptureRef.current?.({
-            ambientLuma: gestureEval.stats.meanLuma,
-            motionRatio: analysis.motionRatio,
-            isInitial: false,
-          });
+        if (now >= napGraceUntilRef.current && now - lastWakeRef.current > 10000) {
+          lastWakeRef.current = now;
+          onPresenceWakeRef.current?.(gaze);
+        }
+      } else {
+        setMotionDetected(false);
+        // Maintain eye contact on stationary user face completely offline
+        if (!gestureEval.isCovered && snap.personPresent && snap.faceGaze) {
+          setCameraGaze({ x: snap.faceGaze.x * 14, y: snap.faceGaze.y * 8 });
         }
       }
+
+      // React naturally on device when lighting shifts sharply or scene changes
+      const hasLightingShift = snap.lightingShift !== null && now - lastSceneAnalyzedRef.current >= 6500;
+      const shouldCaptureScene =
+        !gestureEval.isCovered &&
+        now >= napGraceUntilRef.current &&
+        (hasLightingShift ||
+          (analysis !== null &&
+            shouldTriggerAutoVision(analysis.motionRatio, now, lastSceneAnalyzedRef.current, 22000, 0.085)));
+
+      if (shouldCaptureScene) {
+        lastSceneAnalyzedRef.current = now;
+        onAutoSceneCaptureRef.current?.({
+          ambientLuma: snap.ambientLuma,
+          motionRatio: analysis?.motionRatio ?? 0.05,
+          isInitial: false,
+          visionSnapshot: snap,
+        });
+      }
+
       prevLumaRef.current = currLuma;
     }, 160);
 
@@ -277,6 +367,8 @@ export function useCameraVision({
     motionDetected,
     activeGesture,
     ambientLuma,
+    visionSnapshot,
+    getVisionSnapshot: () => visionSnapshotRef.current,
     startCamera,
     stopCamera,
     toggleCamera,

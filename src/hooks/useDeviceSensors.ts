@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 
 export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState(
@@ -19,29 +20,130 @@ export function useOnlineStatus() {
   return isOnline;
 }
 
-export function useWakeLock() {
-  const [supported] = useState(() => typeof navigator !== 'undefined' && 'wakeLock' in navigator);
-  const [active, setActive] = useState(false);
-  const sentinelRef = useRef<WakeLockSentinel | null>(null);
+function isNativeAndroidPlatform(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
 
-  const enable = useCallback(async () => {
-    if (!supported) return false;
-    try {
-      const sentinel = await navigator.wakeLock.request('screen');
-      sentinelRef.current = sentinel;
-      setActive(true);
-      sentinel.addEventListener('release', () => {
-        setActive(false);
-        sentinelRef.current = null;
-      });
-      return true;
-    } catch {
-      setActive(false);
+export function useWakeLock() {
+  const isNative = isNativeAndroidPlatform();
+  const hasWebWakeLock = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+  const hasCanvasStreamFallback =
+    typeof document !== 'undefined' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof HTMLCanvasElement.prototype.captureStream === 'function';
+
+  const [supported] = useState(() => isNative || hasWebWakeLock || hasCanvasStreamFallback);
+  const [active, setActive] = useState(isNative);
+  const sentinelRef = useRef<WakeLockSentinel | null>(null);
+  const desiredActiveRef = useRef(isNative);
+  const fallbackVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fallbackStreamRef = useRef<MediaStream | null>(null);
+
+  const stopVideoFallback = useCallback(() => {
+    if (fallbackVideoRef.current) {
+      try {
+        fallbackVideoRef.current.pause();
+        fallbackVideoRef.current.srcObject = null;
+        fallbackVideoRef.current.remove();
+      } catch {
+        // ignore
+      }
+      fallbackVideoRef.current = null;
+    }
+    if (fallbackStreamRef.current) {
+      fallbackStreamRef.current.getTracks().forEach((t) => t.stop());
+      fallbackStreamRef.current = null;
+    }
+  }, []);
+
+  const startVideoFallback = useCallback(async () => {
+    if (isNative || !hasCanvasStreamFallback || typeof document === 'undefined') {
       return false;
     }
-  }, [supported]);
+    if (fallbackVideoRef.current && !fallbackVideoRef.current.paused) {
+      return true;
+    }
+    try {
+      let video = fallbackVideoRef.current;
+      if (!video) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 2;
+        canvas.height = 2;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#050608';
+          ctx.fillRect(0, 0, 2, 2);
+        }
+        const stream = canvas.captureStream(1);
+        fallbackStreamRef.current = stream;
+
+        video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.loop = true;
+        video.setAttribute('aria-hidden', 'true');
+        video.setAttribute('playsinline', '');
+        video.setAttribute('muted', '');
+        video.className = 'fixed bottom-0 right-0 w-px h-px opacity-[0.001] pointer-events-none';
+        video.srcObject = stream;
+        document.body.appendChild(video);
+        fallbackVideoRef.current = video;
+      }
+      await video.play();
+      setActive(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [hasCanvasStreamFallback, isNative]);
+
+  const enable = useCallback(async () => {
+    desiredActiveRef.current = true;
+    if (isNative) {
+      // MainActivity holds WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON + WebView.setKeepScreenOn(true)
+      setActive(true);
+    }
+
+    if (hasWebWakeLock) {
+      if (sentinelRef.current) {
+        setActive(true);
+        return true;
+      }
+      try {
+        const sentinel = await navigator.wakeLock.request('screen');
+        sentinelRef.current = sentinel;
+        stopVideoFallback();
+        setActive(true);
+        sentinel.addEventListener('release', () => {
+          sentinelRef.current = null;
+          if (!isNative && !fallbackVideoRef.current) {
+            setActive(false);
+          }
+        });
+        return true;
+      } catch {
+        // Fall through to silent video fallback for older Android 10 WebViews or gesture-gated environments
+      }
+    }
+
+    if (isNative) {
+      return true;
+    }
+
+    const fallbackOk = await startVideoFallback();
+    if (!fallbackOk) {
+      setActive(false);
+    }
+    return fallbackOk;
+  }, [hasWebWakeLock, isNative, startVideoFallback, stopVideoFallback]);
 
   const disable = useCallback(async () => {
+    desiredActiveRef.current = false;
+    stopVideoFallback();
     if (sentinelRef.current) {
       try {
         await sentinelRef.current.release();
@@ -50,8 +152,8 @@ export function useWakeLock() {
       }
       sentinelRef.current = null;
     }
-    setActive(false);
-  }, []);
+    setActive(isNative);
+  }, [isNative, stopVideoFallback]);
 
   const toggle = useCallback(async () => {
     if (active) {
@@ -62,16 +164,38 @@ export function useWakeLock() {
   }, [active, disable, enable]);
 
   useEffect(() => {
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && active && !sentinelRef.current) {
+    const reacquireIfDesired = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        desiredActiveRef.current &&
+        !sentinelRef.current
+      ) {
         void enable();
       }
     };
-    document.addEventListener('visibilitychange', handleVisibility);
+
+    document.addEventListener('visibilitychange', reacquireIfDesired);
+    window.addEventListener('focus', reacquireIfDesired);
+    window.addEventListener('pointerdown', reacquireIfDesired, { passive: true });
+    window.addEventListener('keydown', reacquireIfDesired, { passive: true });
+
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('visibilitychange', reacquireIfDesired);
+      window.removeEventListener('focus', reacquireIfDesired);
+      window.removeEventListener('pointerdown', reacquireIfDesired);
+      window.removeEventListener('keydown', reacquireIfDesired);
     };
-  }, [active, enable]);
+  }, [enable]);
+
+  useEffect(() => {
+    return () => {
+      stopVideoFallback();
+      if (sentinelRef.current) {
+        void sentinelRef.current.release().catch(() => {});
+        sentinelRef.current = null;
+      }
+    };
+  }, [stopVideoFallback]);
 
   return { supported, active, toggle, enable, disable };
 }
